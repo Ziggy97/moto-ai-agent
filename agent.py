@@ -69,12 +69,12 @@ class TelegramClient:
     def __init__(self, token: str) -> None:
         self.base_url = f"https://api.telegram.org/bot{token}"
         self.file_url = f"https://api.telegram.org/file/bot{token}"
-        self.client = httpx.AsyncClient(timeout=45.0)
+        self.client = httpx.AsyncClient(timeout=httpx.Timeout(24.0, connect=8.0))
 
     async def close(self) -> None:
         await self.client.aclose()
 
-    async def get_updates(self, offset: int | None = None, timeout: int = 25) -> list[dict[str, Any]]:
+    async def get_updates(self, offset: int | None = None, timeout: int = 15) -> list[dict[str, Any]]:
         params: dict[str, Any] = {"timeout": timeout}
         if offset is not None:
             params["offset"] = offset
@@ -581,7 +581,7 @@ class MotoSentinelAgent:
         offset: int | None = None
         while self.running:
             try:
-                updates = await self.tg.get_updates(offset=offset, timeout=25)
+                updates = await self.tg.get_updates(offset=offset, timeout=15)
                 for upd in updates:
                     offset = upd["update_id"] + 1
                     msg = upd.get("message") or {}
@@ -798,6 +798,9 @@ class MotoSentinelAgent:
                         self._record_event(warning)
                         await self.tg.send_message(self.owner_id, warning)
                     await asyncio.to_thread(self.hw.cleanup_temp)
+
+                if tick % 150 == 0:
+                    await asyncio.to_thread(self.hw.acquire_wake_lock)
 
                 tick += 1
                 await asyncio.sleep(2.0)
