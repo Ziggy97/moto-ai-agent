@@ -170,6 +170,8 @@ class MotoSentinelAgent:
         # Cámara en vivo / Panel web (puede ser bajo demanda con /vivo o siempre activo)
         self.web_enabled = env_bool("ENABLE_WEB_DASHBOARD", False)
         self.web_port = int(os.getenv("WEB_DASHBOARD_PORT", "8080"))
+        self.live_video_source_url = os.getenv("LIVE_VIDEO_SOURCE_URL", "").strip()
+        self.gdrive_remote = os.getenv("GDRIVE_REMOTE", "").strip()
         self.web_running = False
         self._live_cam_task: asyncio.Task[Any] | None = None
 
@@ -205,6 +207,22 @@ class MotoSentinelAgent:
         task = asyncio.create_task(coro)
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
+
+    def _backup_to_drive(self, file_path: Path, subfolder: str) -> None:
+        """Sube en segundo plano una foto o grabación a Google Drive si GDRIVE_REMOTE está configurado."""
+        if not self.gdrive_remote or not file_path.exists():
+            return
+
+        async def _upload() -> None:
+            ok, info = await asyncio.to_thread(
+                self.hw.upload_to_gdrive, file_path, self.gdrive_remote, subfolder
+            )
+            if ok:
+                log.info("Subido a Drive: %s", info)
+            else:
+                log.warning("Fallo subida a Drive (%s): %s", file_path.name, info)
+
+        self._spawn(_upload())
 
     def _record_event(self, text: str) -> None:
         stamp = time.strftime("%H:%M:%S")
@@ -285,11 +303,13 @@ class MotoSentinelAgent:
         )
 
     async def _send_hourly_photo(self, initial: bool = False) -> None:
-        photo = await asyncio.to_thread(self.hw.take_photo, "hourly_latest.jpg")
+        stamp = time.strftime("%H%M%S")
+        photo = await asyncio.to_thread(self.hw.take_photo, f"hourly_{stamp}.jpg")
         if not photo:
             await self.tg.send_message(self.owner_id, "⚠️ No pude tomar la foto programada.")
             return
         self.latest_photo = photo
+        self._backup_to_drive(photo, "fotos")
         desc = await self.brain.analyze_image(
             photo,
             "Reporte periódico de seguridad del hogar. Describe brevemente en 1-2 frases si todo se ve normal.",
@@ -366,6 +386,7 @@ class MotoSentinelAgent:
             if not photo:
                 return {"ok": False, "error": "No se pudo capturar la foto."}
             self.latest_photo = photo
+            self._backup_to_drive(photo, "fotos")
             description = await self.brain.analyze_image(photo, question)
             await self.tg.send_photo(self.owner_id, photo, caption=description)
             return {"ok": True, "description": description}
@@ -630,6 +651,9 @@ class MotoSentinelAgent:
                         )
                         if moved:
                             log.info("Movimiento detectado localmente (score=%.2f)", score)
+                            alert_copy = self.hw.tmp_dir / f"motion_{time.strftime('%H%M%S')}.jpg"
+                            alert_copy.write_bytes(photo.read_bytes())
+                            self._backup_to_drive(alert_copy, "alertas")
                             desc = await self.brain.analyze_image(
                                 photo,
                                 "Se detectó movimiento en la cámara de seguridad. "
@@ -667,7 +691,7 @@ class MotoSentinelAgent:
         Filtro inteligente de VOCES humanas (ignora ruido de calle):
         1) Graba 4s localmente y mide decibelios con ffmpeg (0 costo API).
         2) Si supera el umbral, pregunta a Gemini si hay VOCES humanas cercanas ([VOZ] vs [RUIDO]).
-        3) Solo si es [VOZ], graba 30 segundos completos y los envía + resumen a Telegram.
+        3) Solo si es [VOZ], graba 30 segundos completos y los envía + resumen a Telegram (y Google Drive).
         """
         while self.running:
             try:
@@ -704,9 +728,10 @@ class MotoSentinelAgent:
                                     long_clip = await asyncio.to_thread(
                                         self.hw.record_audio,
                                         self.away_voice_record_sec,
-                                        f"voice_alert_{int(time.time())}.m4a",
+                                        f"voice_alert_{time.strftime('%H%M%S')}.m4a",
                                     )
                                 if long_clip:
+                                    self._backup_to_drive(long_clip, "audios")
                                     summary = await self.brain.analyze_audio(
                                         long_clip,
                                         "Resume brevemente qué voces se escuchan y qué dicen en esta grabación de 30 segundos.",

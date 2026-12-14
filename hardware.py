@@ -242,6 +242,32 @@ class MotoHardware:
             return None
         return None
 
+    def upload_to_gdrive(self, file_path: Path, remote_base: str, subfolder: str = "") -> tuple[bool, str]:
+        """
+        Sube un archivo en segundo plano a Google Drive usando rclone.
+        remote_base ejemplo: 'gdrive:MotoSentinel'
+        Organiza automáticamente por fecha: gdrive:MotoSentinel/YYYY-MM-DD/<subfolder>/
+        """
+        remote_base = remote_base.strip().rstrip("/")
+        if not remote_base or not file_path.exists():
+            return False, "Sin remoto configurado o archivo inexistente"
+
+        date_folder = time.strftime("%Y-%m-%d")
+        dest = f"{remote_base}/{date_folder}"
+        if subfolder:
+            dest = f"{dest}/{subfolder.strip('/')}"
+
+        if self.simulated:
+            return True, f"{dest}/{file_path.name} (simulado)"
+
+        if shutil.which("rclone") is None:
+            return False, "rclone no está instalado (pkg install -y rclone)"
+
+        ok, out = self._run(["rclone", "copy", str(file_path), dest], timeout=90)
+        if ok:
+            return True, f"{dest}/{file_path.name}"
+        return False, out or "Error al subir con rclone"
+
     def cleanup_temp(self, max_age_sec: int = 3600) -> None:
         """Elimina fotos/audios temporales antiguos para no llenar los 64 GB."""
         now = time.time()

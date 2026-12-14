@@ -1,13 +1,16 @@
 """
 Panel Web Local + Túnel Público HTTPS temporal (Cloudflare Quick Tunnel).
 - Protegido con token secreto único por sesión (?key=...) + cookie HttpOnly.
-- Al activar /vivo desde Telegram, genera un link HTTPS accesible con datos móviles
-  desde cualquier lugar del mundo, y al apagar /vivo destruye el túnel.
+- Optimizado para datos móviles 4G/5G: comprime cada frame a 640px (~25 KB, 150x más rápido)
+  y encadena frames en cuanto cargan.
+- Modo Turbo 30 FPS opcional: si configuras LIVE_VIDEO_SOURCE_URL (ej. http://127.0.0.1:8081/video
+  desde una app ligera de cámara MJPEG), hace proxy directo del video fluido por el mismo túnel HTTPS.
 """
 
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
 import re
@@ -16,6 +19,15 @@ import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs
+
+import httpx
+
+try:
+    from PIL import Image
+
+    HAS_PIL = True
+except ImportError:
+    HAS_PIL = False
 
 if TYPE_CHECKING:
     from agent import MotoSentinelAgent
@@ -48,7 +60,7 @@ DASHBOARD_HTML = """<!doctype html>
 </style>
 </head>
 <body>
-  <h1>🤖 MotoSentinel En Vivo</h1>
+  <h1>🤖 MotoSentinel En Vivo <span id="modeBadge" class="label"></span></h1>
 
   <div class="grid">
     <div class="card"><div class="label">Batería</div><div id="batt" class="val">--</div></div>
@@ -58,7 +70,7 @@ DASHBOARD_HTML = """<!doctype html>
   </div>
 
   <div class="card">
-    <img id="cam" class="cam" src="/snapshot.jpg?fresh=1" alt="Cámara Moto G9 Play" />
+    <img id="cam" class="cam" alt="Cámara Moto G9 Play" />
     <div class="actions">
       <button onclick="refreshCam(true)">📸 Tomar foto</button>
       <button id="btnAuto" class="on" onclick="toggleAuto()">🔄 Auto-vivo: ON</button>
@@ -69,13 +81,58 @@ DASHBOARD_HTML = """<!doctype html>
       <button onclick="act('torch_off')">🔦 Flash OFF</button>
       <button class="danger" onclick="act('alarm_now')">📢 Probar Sirena</button>
     </div>
-    <div id="msg" class="small">Conexión segura cifrada (auto-refresco cada 3.5s).</div>
+    <div id="msg" class="small">Modo rápido (~25 KB/frame) cifrado por HTTPS.</div>
   </div>
 
 <script>
 const keyParam = new URLSearchParams(location.search).get('key') || '';
 const qs = keyParam ? ('key=' + encodeURIComponent(keyParam)) : '';
-let autoTimer = null;
+const camEl = document.getElementById('cam');
+let autoLive = true;
+let turboStream = false;
+let pendingTimer = null;
+
+function nextFrame() {
+  if (!autoLive || turboStream) return;
+  const extra = qs ? '&' + qs : '';
+  camEl.src = '/snapshot.jpg?fresh=1&fast=1&t=' + Date.now() + extra;
+}
+
+camEl.onload = () => {
+  if (autoLive && !turboStream) {
+    clearTimeout(pendingTimer);
+    pendingTimer = setTimeout(nextFrame, 350);
+  }
+};
+camEl.onerror = () => {
+  if (autoLive && !turboStream) {
+    clearTimeout(pendingTimer);
+    pendingTimer = setTimeout(nextFrame, 1500);
+  }
+};
+
+function refreshCam(fresh=true) {
+  if (turboStream) {
+    camEl.src = '/stream.mjpg' + (qs ? '?' + qs : '');
+    return;
+  }
+  const extra = qs ? '&' + qs : '';
+  camEl.src = '/snapshot.jpg?fresh=' + (fresh ? '1' : '0') + '&fast=1&t=' + Date.now() + extra;
+}
+
+function toggleAuto() {
+  const btn = document.getElementById('btnAuto');
+  autoLive = !autoLive;
+  if (!autoLive) {
+    clearTimeout(pendingTimer);
+    btn.textContent = '🔄 Auto-vivo: OFF';
+    btn.className = '';
+  } else {
+    btn.textContent = '🔄 Auto-vivo: ON';
+    btn.className = 'on';
+    nextFrame();
+  }
+}
 
 async function loadStatus() {
   try {
@@ -90,24 +147,16 @@ async function loadStatus() {
     document.getElementById('btnSent').className = d.sentinel_camera ? 'on' : '';
     document.getElementById('btnDet').className = d.deterrent_enabled ? 'on' : '';
     document.getElementById('btnAc').className = d.acoustic_monitor ? 'on' : '';
+    if (d.turbo_stream && !turboStream) {
+      turboStream = true;
+      document.getElementById('modeBadge').textContent = 'TURBO MJPEG';
+      document.getElementById('msg').textContent = 'Stream MJPEG fluido en tiempo real activo.';
+      camEl.src = '/stream.mjpg' + (qs ? '?' + qs : '');
+    } else if (!turboStream && !camEl.src) {
+      document.getElementById('modeBadge').textContent = 'RÁPIDO 4G';
+      nextFrame();
+    }
   } catch (e) { console.error(e); }
-}
-
-function refreshCam(fresh=true) {
-  const extra = qs ? '&' + qs : '';
-  document.getElementById('cam').src = '/snapshot.jpg?fresh=' + (fresh ? '1' : '0') + '&t=' + Date.now() + extra;
-}
-
-function toggleAuto() {
-  const btn = document.getElementById('btnAuto');
-  if (autoTimer) {
-    clearInterval(autoTimer); autoTimer = null;
-    btn.textContent = '🔄 Auto-vivo: OFF'; btn.className = '';
-  } else {
-    refreshCam(true);
-    autoTimer = setInterval(() => refreshCam(true), 3500);
-    btn.textContent = '🔄 Auto-vivo: ON'; btn.className = 'on';
-  }
 }
 
 async function act(name) {
@@ -119,7 +168,6 @@ async function act(name) {
 }
 
 loadStatus();
-autoTimer = setInterval(() => refreshCam(true), 3500);
 setInterval(loadStatus, 5000);
 </script>
 </body>
@@ -127,8 +175,26 @@ setInterval(loadStatus, 5000);
 """
 
 
+def compress_jpeg_fast(image_path: Path, max_width: int = 640, quality: int = 55) -> bytes:
+    """Reduce fotos de 4 MB a ~25 KB para transmisión rápida por datos móviles."""
+    raw = image_path.read_bytes()
+    if not HAS_PIL:
+        return raw
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            rgb = img.convert("RGB")
+            if rgb.width > max_width:
+                ratio = max_width / float(rgb.width)
+                rgb = rgb.resize((max_width, max(1, int(rgb.height * ratio))))
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+            return buf.getvalue()
+    except Exception:  # noqa: BLE001
+        return raw
+
+
 class LocalWebDashboard:
-    """Servidor HTTP asíncrono + Cloudflare Quick Tunnel opcional con token de sesión."""
+    """Servidor HTTP asíncrono + Cloudflare Quick Tunnel + compresión rápida / proxy MJPEG."""
 
     def __init__(self, agent: "MotoSentinelAgent", host: str = "0.0.0.0", port: int = 8080) -> None:
         self.agent = agent
@@ -138,9 +204,9 @@ class LocalWebDashboard:
         self._tunnel_proc: asyncio.subprocess.Process | None = None
         self.access_token: str = secrets.token_urlsafe(16)
         self.public_url: str | None = None
+        self._cam_lock = asyncio.Lock()
 
     async def start(self, with_public_tunnel: bool = True) -> str | None:
-        """Inicia el servidor local y (si cloudflared está instalado) abre un túnel HTTPS público."""
         self.access_token = secrets.token_urlsafe(16)
         if not self._server:
             self._server = await asyncio.start_server(self._handle_client, self.host, self.port)
@@ -190,7 +256,6 @@ class LocalWebDashboard:
                 if match:
                     url = f"{match.group(0)}/?key={self.access_token}"
                     log.info("Túnel HTTPS público activo: %s", match.group(0))
-                    # Drena stdout en segundo plano para que no se llene el buffer
                     asyncio.create_task(self._drain_tunnel_output(proc))
                     return url
         except Exception as exc:  # noqa: BLE001
@@ -249,6 +314,25 @@ class LocalWebDashboard:
                 return True
         return False
 
+    async def _proxy_mjpeg_stream(self, writer: asyncio.StreamWriter, source_url: str) -> None:
+        """Hace proxy en tiempo real de un stream MJPEG local (ej. IP Webcam / IP_Cam en puerto 8081)."""
+        async with httpx.AsyncClient(timeout=None) as client:
+            async with client.stream("GET", source_url) as resp:
+                ctype = resp.headers.get("content-type", "multipart/x-mixed-replace; boundary=frame")
+                header = (
+                    "HTTP/1.1 200 OK\r\n"
+                    f"Content-Type: {ctype}\r\n"
+                    "Cache-Control: no-store\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("ascii")
+                writer.write(header)
+                await writer.drain()
+                async for chunk in resp.aiter_bytes(chunk_size=16384):
+                    if writer.is_closing():
+                        break
+                    writer.write(chunk)
+                    await writer.drain()
+
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
@@ -295,19 +379,31 @@ class LocalWebDashboard:
 
             if method == "GET" and path == "/api/status":
                 status = await self.agent.get_public_status()
+                status["turbo_stream"] = bool(self.agent.live_video_source_url)
                 body = json.dumps(status, ensure_ascii=False).encode("utf-8")
                 await self._send_response(writer, "200 OK", "application/json; charset=utf-8", body)
                 return
 
+            if method == "GET" and path == "/stream.mjpg" and self.agent.live_video_source_url:
+                await self._proxy_mjpeg_stream(writer, self.agent.live_video_source_url)
+                return
+
             if method == "GET" and path == "/snapshot.jpg":
                 fresh = "fresh=1" in query
+                fast = "fast=1" in query
                 photo: Path | None = self.agent.latest_photo
                 if fresh or not photo or not photo.exists():
-                    photo = await asyncio.to_thread(self.agent.hw.take_photo, "web_snapshot.jpg")
-                    if photo:
-                        self.agent.latest_photo = photo
+                    async with self._cam_lock:
+                        photo = await asyncio.to_thread(self.agent.hw.take_photo, "web_snapshot.jpg")
+                        if photo:
+                            self.agent.latest_photo = photo
                 if photo and photo.exists():
-                    await self._send_response(writer, "200 OK", "image/jpeg", photo.read_bytes())
+                    img_bytes = (
+                        await asyncio.to_thread(compress_jpeg_fast, photo)
+                        if fast
+                        else photo.read_bytes()
+                    )
+                    await self._send_response(writer, "200 OK", "image/jpeg", img_bytes)
                 else:
                     await self._send_response(writer, "404 Not Found", "text/plain", b"No snapshot")
                 return
