@@ -234,7 +234,7 @@ class MotoSentinelAgent:
         return "🏠🔓 ¡Bienvenido de vuelta! Modo Fuera de Casa DESACTIVADO (fotos por hora y detector de voces apagados)."
 
     async def set_live_camera(self, enabled: bool, minutes: float = 5.0) -> str:
-        """Enciende el panel web con cámara en vivo por N minutos o lo apaga."""
+        """Enciende el panel web + túnel HTTPS (datos móviles) por N minutos o lo apaga."""
         if self._live_cam_task and not self._live_cam_task.done():
             self._live_cam_task.cancel()
             self._live_cam_task = None
@@ -244,14 +244,14 @@ class MotoSentinelAgent:
                 await self.web.stop()
                 self.web_running = False
             self._record_event("Cámara en vivo apagada")
-            return "📹 Cámara en vivo apagada."
+            return "📹 Cámara en vivo y túnel HTTPS apagados."
 
-        if not self.web_running:
-            await self.web.start()
-            self.web_running = True
+        public_url = await self.web.start(with_public_tunnel=True)
+        self.web_running = True
 
         mins = max(1.0, min(float(minutes), 60.0))
         ip = self.hw.get_local_ip()
+        local_url = f"http://{ip}:{self.web_port}/?key={self.web.access_token}"
         self._record_event(f"Cámara en vivo activa ({int(mins)} min)")
 
         async def _auto_stop() -> None:
@@ -262,7 +262,7 @@ class MotoSentinelAgent:
                     self.web_running = False
                     await self.tg.send_message(
                         self.owner_id,
-                        f"📹 Cámara en vivo apagada automáticamente tras {int(mins)} min.",
+                        f"📹 Cámara en vivo y túnel HTTPS cerrados automáticamente tras {int(mins)} min.",
                     )
             except asyncio.CancelledError:
                 pass
@@ -270,11 +270,18 @@ class MotoSentinelAgent:
         if not self.web_enabled:
             self._live_cam_task = asyncio.create_task(_auto_stop())
 
+        if public_url:
+            return (
+                f"📹 Cámara en vivo ACTIVADA por {int(mins)} min (cifrada con clave única):\n\n"
+                f"📱 Desde afuera (datos móviles 4G/5G):\n{public_url}\n\n"
+                f"🏠 Desde tu Wi-Fi local:\n{local_url}\n\n"
+                "(Se apaga sola al terminar o con /vivo off)"
+            )
+
         return (
             f"📹 Cámara en vivo ACTIVADA por {int(mins)} min:\n"
-            f"🌐 http://{ip}:{self.web_port}\n"
-            "(Pulsa 'Auto-vivo' en el panel para ver flujo continuo. "
-            "Usa /vivo off para apagarla antes.)"
+            f"🏠 Wi-Fi local: {local_url}\n"
+            "⚠️ No pude abrir el túnel para datos móviles (instala `pkg install -y cloudflared` en Termux)."
         )
 
     async def _send_hourly_photo(self, initial: bool = False) -> None:

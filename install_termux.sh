@@ -5,8 +5,8 @@ set -e
 echo "=== 1. Actualizando paquetes de Termux ==="
 pkg update -y && pkg upgrade -y -o Dpkg::Options::="--force-confnew"
 
-echo "=== 2. Instalando Python, Pillow, ffmpeg, Termux:API, OpenSSH y tmux ==="
-pkg install -y python python-pillow ffmpeg termux-api openssh tmux
+echo "=== 2. Instalando Python, Pillow, ffmpeg, cloudflared, Termux:API, OpenSSH y tmux ==="
+pkg install -y python python-pillow ffmpeg cloudflared termux-api openssh tmux
 
 echo "=== 3. Instalando httpx (cliente ligero sin compilación C/Rust) ==="
 pip install --upgrade pip httpx

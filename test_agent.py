@@ -138,22 +138,28 @@ class TestHardwareAgentAndDashboard(unittest.TestCase):
             self.assertFalse(res_away_off["away_mode"])
             self.assertFalse(agent.acoustic_enabled)
 
-            # 2. Cámara en vivo bajo demanda (/vivo)
+            # 2. Cámara en vivo bajo demanda (/vivo) con token de seguridad
             res_live = await agent.handle_tool_call(
                 "start_live_camera", {"enabled": True, "minutes": 5}
             )
             self.assertTrue(res_live["live_camera"])
+            token = agent.web.access_token
             async with httpx.AsyncClient() as client:
-                r_html = await client.get("http://127.0.0.1:18089/")
-                self.assertEqual(r_html.status_code, 200)
-                self.assertIn("MotoSentinel 24/7", r_html.text)
+                # Sin token debe rechazar con 403
+                r_denied = await client.get("http://127.0.0.1:18089/")
+                self.assertEqual(r_denied.status_code, 403)
 
-                r_status = await client.get("http://127.0.0.1:18089/api/status")
+                # Con token debe permitir acceso
+                r_html = await client.get(f"http://127.0.0.1:18089/?key={token}")
+                self.assertEqual(r_html.status_code, 200)
+                self.assertIn("MotoSentinel", r_html.text)
+
+                r_status = await client.get(f"http://127.0.0.1:18089/api/status?key={token}")
                 self.assertEqual(r_status.status_code, 200)
                 data = r_status.json()
                 self.assertTrue(data["deterrent_enabled"])
 
-                r_act = await client.post("http://127.0.0.1:18089/api/action/sentinel")
+                r_act = await client.post(f"http://127.0.0.1:18089/api/action/sentinel?key={token}")
                 self.assertEqual(r_act.status_code, 200)
                 self.assertTrue(agent.sentinel_enabled)
 
