@@ -116,14 +116,18 @@ class GeminiBrain:
     def _endpoint(self) -> str:
         return (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.model}:generateContent?key={self.api_key}"
+            f"{self.model}:generateContent"
         )
 
     async def close(self) -> None:
         await self.client.aclose()
 
     async def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
-        resp = await self.client.post(self._endpoint, json=payload)
+        resp = await self.client.post(
+            self._endpoint,
+            headers={"x-goog-api-key": self.api_key},
+            json=payload,
+        )
         resp.raise_for_status()
         return resp.json()
 
