@@ -128,9 +128,21 @@ class TestHardwareAgentAndDashboard(unittest.TestCase):
             res_alarm = await agent.handle_tool_call("trigger_alarm", {"message": "Prueba"})
             self.assertTrue(res_alarm["ok"])
 
-            # 2. Panel web local
-            assert agent.web is not None
-            await agent.web.start()
+            # Modo Fuera de Casa (/salir y /volvi)
+            res_away_on = await agent.handle_tool_call("set_away_mode", {"enabled": True})
+            self.assertTrue(res_away_on["away_mode"])
+            self.assertTrue(agent.acoustic_enabled)
+            await asyncio.sleep(0.05)
+
+            res_away_off = await agent.handle_tool_call("set_away_mode", {"enabled": False})
+            self.assertFalse(res_away_off["away_mode"])
+            self.assertFalse(agent.acoustic_enabled)
+
+            # 2. Cámara en vivo bajo demanda (/vivo)
+            res_live = await agent.handle_tool_call(
+                "start_live_camera", {"enabled": True, "minutes": 5}
+            )
+            self.assertTrue(res_live["live_camera"])
             async with httpx.AsyncClient() as client:
                 r_html = await client.get("http://127.0.0.1:18089/")
                 self.assertEqual(r_html.status_code, 200)
@@ -140,13 +152,13 @@ class TestHardwareAgentAndDashboard(unittest.TestCase):
                 self.assertEqual(r_status.status_code, 200)
                 data = r_status.json()
                 self.assertTrue(data["deterrent_enabled"])
-                self.assertTrue(data["acoustic_monitor"])
 
                 r_act = await client.post("http://127.0.0.1:18089/api/action/sentinel")
                 self.assertEqual(r_act.status_code, 200)
                 self.assertTrue(agent.sentinel_enabled)
 
-            await agent.web.stop()
+            res_live_off = await agent.handle_tool_call("start_live_camera", {"enabled": False})
+            self.assertFalse(res_live_off["live_camera"])
             await agent.brain.close()
             await agent.tg.close()
 

@@ -134,6 +134,32 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
         "parameters": {"type": "OBJECT", "properties": {}},
     },
     {
+        "name": "set_away_mode",
+        "description": (
+            "Activa o desactiva el Modo Fuera de Casa: cuando está activo envía 1 foto cada hora, "
+            "filtra ruidos de calle y si detecta VOCES humanas graba 30 segundos de audio y los envía por Telegram."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "enabled": {"type": "BOOLEAN", "description": "true al salir de casa, false al regresar."}
+            },
+            "required": ["enabled"],
+        },
+    },
+    {
+        "name": "start_live_camera",
+        "description": "Enciende temporalmente la cámara en vivo (panel web) por unos minutos o la apaga.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "enabled": {"type": "BOOLEAN", "description": "true para encender, false para apagar."},
+                "minutes": {"type": "NUMBER", "description": "Minutos activa antes de apagarse sola (por defecto 5)."},
+            },
+            "required": ["enabled"],
+        },
+    },
+    {
         "name": "schedule_reminder",
         "description": "Programa un recordatorio que avisará por Telegram y por voz en el parlante.",
         "parameters": {
