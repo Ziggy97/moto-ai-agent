@@ -1,0 +1,211 @@
+"""
+Cerebro IA multimodal usando la API REST de Google Gemini vía httpx
+(cero dependencias pesadas de C/Rust para instalar sin errores en Termux).
+
+Soporta:
+- Chat con memoria corta
+- Visión por cámara (analizar fotos del Moto G9 Play)
+- Audio nativo (notas de voz de Telegram o micrófono del Moto G9 Play)
+- Function Calling (la IA decide cuándo usar linterna, cámara, parlante, sensores o recordatorios)
+"""
+
+from __future__ import annotations
+
+import base64
+from collections import deque
+from pathlib import Path
+from typing import Any, Callable, Awaitable
+
+import httpx
+
+SYSTEM_INSTRUCTION = (
+    "Eres MotoSentinel, un agente de IA 24/7 que vive físicamente dentro de un celular "
+    "Motorola Moto G9 Play reciclado. Eres útil, directo, ingenioso y hablas en español. "
+    "Tienes acceso real a los sensores y periféricos del teléfono mediante herramientas: "
+    "cámara trasera de 48 MP, flash/linterna, parlante (TTS), micrófono, acelerómetro, "
+    "sensor de luz, estado de batería/temperatura, modo centinela y recordatorios. "
+    "Cuando el usuario pida una acción física (tomar foto, prender linterna, hablar en voz alta, "
+    "revisar sensores/batería, activar/desactivar centinela o crear un recordatorio), "
+    "usa siempre la herramienta correspondiente."
+)
+
+TOOL_DECLARATIONS: list[dict[str, Any]] = [
+    {
+        "name": "take_photo_and_analyze",
+        "description": "Toma una foto con la cámara del Moto G9 Play, la envía al usuario y responde qué se ve.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "question": {
+                    "type": "STRING",
+                    "description": "Qué buscar o describir en la foto (ej. 'describe qué ves').",
+                },
+                "use_flash": {
+                    "type": "BOOLEAN",
+                    "description": "Si debe encender brevemente el flash antes de tomar la foto.",
+                },
+            },
+            "required": ["question"],
+        },
+    },
+    {
+        "name": "set_torch",
+        "description": "Enciende o apaga la linterna (flash LED) del Moto G9 Play.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "on": {"type": "BOOLEAN", "description": "true para encender, false para apagar."}
+            },
+            "required": ["on"],
+        },
+    },
+    {
+        "name": "speak_aloud",
+        "description": "Dice un mensaje en voz alta usando el parlante del Moto G9 Play.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "text": {"type": "STRING", "description": "Texto a decir en voz alta."}
+            },
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "get_device_status",
+        "description": "Lee batería, temperatura, acelerómetro, luz ambiental y estado de los modos 24/7.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "toggle_sentinel",
+        "description": "Activa o desactiva el modo centinela de cámara con detección local de movimiento.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "enabled": {"type": "BOOLEAN", "description": "true para activar, false para desactivar."}
+            },
+            "required": ["enabled"],
+        },
+    },
+    {
+        "name": "schedule_reminder",
+        "description": "Programa un recordatorio que avisará por Telegram y por voz en el parlante.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "minutes": {"type": "NUMBER", "description": "Minutos hasta el recordatorio."},
+                "message": {"type": "STRING", "description": "Texto del recordatorio."},
+            },
+            "required": ["minutes", "message"],
+        },
+    },
+]
+
+ToolHandler = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
+
+
+class GeminiBrain:
+    """Cliente asíncrono ligero para Gemini con memoria y herramientas."""
+
+    def __init__(self, api_key: str, model: str = "gemini-2.5-flash") -> None:
+        self.api_key = api_key
+        self.model = model
+        self.history: deque[dict[str, Any]] = deque(maxlen=16)
+        self.client = httpx.AsyncClient(timeout=45.0)
+
+    @property
+    def _endpoint(self) -> str:
+        return (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self.model}:generateContent?key={self.api_key}"
+        )
+
+    async def close(self) -> None:
+        await self.client.aclose()
+
+    async def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
+        resp = await self.client.post(self._endpoint, json=payload)
+        resp.raise_for_status()
+        return resp.json()
+
+    @staticmethod
+    def _extract_parts(data: dict[str, Any]) -> list[dict[str, Any]]:
+        candidates = data.get("candidates") or []
+        if not candidates:
+            return []
+        return candidates[0].get("content", {}).get("parts", [])
+
+    async def chat(
+        self,
+        user_text: str,
+        tool_handler: ToolHandler | None = None,
+        audio_path: Path | None = None,
+        audio_mime: str = "audio/mp4",
+    ) -> str:
+        """Envía texto (y opcionalmente audio) a Gemini y ejecuta herramientas si las solicita."""
+        parts: list[dict[str, Any]] = []
+        if audio_path and audio_path.exists():
+            b64 = base64.b64encode(audio_path.read_bytes()).decode("ascii")
+            parts.append({"inline_data": {"mime_type": audio_mime, "data": b64}})
+        if user_text:
+            parts.append({"text": user_text})
+
+        self.history.append({"role": "user", "parts": parts})
+
+        payload: dict[str, Any] = {
+            "system_instruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
+            "contents": list(self.history),
+            "tools": [{"function_declarations": TOOL_DECLARATIONS}],
+        }
+
+        data = await self._post(payload)
+        model_parts = self._extract_parts(data)
+
+        # Hasta 3 rondas de ejecución de herramientas si el modelo las solicita
+        for _ in range(3):
+            func_calls = [p["functionCall"] for p in model_parts if "functionCall" in p]
+            if not func_calls or tool_handler is None:
+                break
+
+            self.history.append({"role": "model", "parts": model_parts})
+            response_parts: list[dict[str, Any]] = []
+            for call in func_calls:
+                name = call["name"]
+                args = call.get("args") or {}
+                result = await tool_handler(name, args)
+                response_parts.append(
+                    {
+                        "functionResponse": {
+                            "name": name,
+                            "response": result,
+                        }
+                    }
+                )
+            self.history.append({"role": "user", "parts": response_parts})
+            payload["contents"] = list(self.history)
+            data = await self._post(payload)
+            model_parts = self._extract_parts(data)
+
+        reply = "\n".join(p["text"] for p in model_parts if "text" in p).strip()
+        if not reply:
+            reply = "Listo."
+        self.history.append({"role": "model", "parts": [{"text": reply}]})
+        return reply
+
+    async def analyze_image(self, image_path: Path, prompt: str) -> str:
+        """Analiza una foto tomada por el Moto G9 Play sin contaminar el historial."""
+        b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
+        payload = {
+            "system_instruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"inline_data": {"mime_type": "image/jpeg", "data": b64}},
+                        {"text": prompt},
+                    ],
+                }
+            ],
+        }
+        data = await self._post(payload)
+        parts = self._extract_parts(data)
+        return "\n".join(p["text"] for p in parts if "text" in p).strip() or "No pude describir la imagen."

@@ -1,0 +1,208 @@
+"""
+Interfaz de hardware para Motorola Moto G9 Play usando Termux:API.
+Incluye modo simulación automático si se ejecuta fuera de Android/Termux
+(útil para pruebas en PC).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+
+def is_termux_available() -> bool:
+    """Devuelve True si los binarios de Termux:API están disponibles."""
+    return shutil.which("termux-battery-status") is not None
+
+
+class MotoHardware:
+    """Controla cámara, micrófono, parlante, linterna y sensores vía Termux:API."""
+
+    def __init__(self, tts_language: str = "es", camera_id: str = "0") -> None:
+        self.tts_language = tts_language
+        self.camera_id = str(camera_id)
+        self.simulated = not is_termux_available()
+        self.tmp_dir = Path(tempfile.gettempdir()) / "moto_ai_agent"
+        self.tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    def _run(self, cmd: list[str], timeout: int = 20) -> tuple[bool, str]:
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True, proc.stdout.strip()
+            return False, (proc.stderr or proc.stdout).strip()
+        except Exception as exc:  # noqa: BLE001
+            return False, str(exc)
+
+    def acquire_wake_lock(self) -> bool:
+        """Evita que Android suspenda el CPU cuando la pantalla está apagada."""
+        if self.simulated:
+            return True
+        ok, _ = self._run(["termux-wake-lock"], timeout=5)
+        return ok
+
+    def release_wake_lock(self) -> bool:
+        if self.simulated:
+            return True
+        ok, _ = self._run(["termux-wake-unlock"], timeout=5)
+        return ok
+
+    def get_battery_status(self) -> dict[str, Any]:
+        """Lee porcentaje, temperatura, estado de carga y salud de la batería."""
+        if self.simulated:
+            return {
+                "percentage": 78,
+                "temperature": 31.4,
+                "status": "CHARGING",
+                "plugged": "PLUGGED_AC",
+                "health": "GOOD",
+                "simulated": True,
+            }
+        ok, out = self._run(["termux-battery-status"], timeout=10)
+        if not ok or not out:
+            return {"error": out or "No se pudo leer la batería"}
+        try:
+            return json.loads(out)
+        except json.JSONDecodeError:
+            return {"error": f"Salida inválida: {out}"}
+
+    def take_photo(self, filename: str | None = None, camera_id: str | None = None) -> Path | None:
+        """Toma una foto con la cámara trasera (0) o frontal (1)."""
+        cam = str(camera_id if camera_id is not None else self.camera_id)
+        target = self.tmp_dir / (filename or f"photo_{int(time.time())}.jpg")
+        if target.exists():
+            target.unlink()
+
+        if self.simulated:
+            # Genera un archivo JPEG mínimo o PNG dummy para pruebas locales
+            target.write_bytes(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9")
+            return target
+
+        ok, _ = self._run(["termux-camera-photo", "-c", cam, str(target)], timeout=25)
+        if ok and target.exists() and target.stat().st_size > 0:
+            return target
+        return None
+
+    def set_torch(self, on: bool) -> bool:
+        """Enciende o apaga el flash LED trasero."""
+        if self.simulated:
+            return True
+        ok, _ = self._run(["termux-torch", "on" if on else "off"], timeout=5)
+        return ok
+
+    def vibrate(self, duration_ms: int = 300) -> bool:
+        if self.simulated:
+            return True
+        ok, _ = self._run(["termux-vibrate", "-d", str(duration_ms), "-f"], timeout=5)
+        return ok
+
+    def speak(self, text: str) -> bool:
+        """Habla en voz alta por el parlante del Moto G9 Play."""
+        clean_text = text.replace("\n", " ").strip()[:600]
+        if not clean_text:
+            return False
+        if self.simulated:
+            return True
+        ok, _ = self._run(
+            ["termux-tts-speak", "-l", self.tts_language, clean_text],
+            timeout=30,
+        )
+        return ok
+
+    def record_audio(self, seconds: int = 6, filename: str | None = None) -> Path | None:
+        """Graba audio del micrófono en formato WAV/M4A."""
+        target = self.tmp_dir / (filename or f"audio_{int(time.time())}.m4a")
+        if target.exists():
+            target.unlink()
+
+        if self.simulated:
+            target.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+            return target
+
+        # Detiene cualquier grabación anterior colgada
+        self._run(["termux-microphone-record", "-q"], timeout=5)
+        ok, _ = self._run(
+            [
+                "termux-microphone-record",
+                "-f",
+                str(target),
+                "-l",
+                str(seconds),
+                "-e",
+                "aac",
+                "-r",
+                "16000",
+                "-c",
+                "1",
+            ],
+            timeout=10,
+        )
+        if not ok:
+            return None
+
+        time.sleep(seconds + 1.2)
+        self._run(["termux-microphone-record", "-q"], timeout=5)
+        if target.exists() and target.stat().st_size > 0:
+            return target
+        return None
+
+    def read_sensors(self, sensor_keywords: list[str] | None = None) -> dict[str, Any]:
+        """Lee sensores físicos (acelerómetro, luz ambiental, proximidad)."""
+        if self.simulated:
+            return {
+                "accelerometer": [0.05, 0.02, 9.81],
+                "light": [145.0],
+                "simulated": True,
+            }
+
+        keywords = sensor_keywords or ["accelerometer", "light"]
+        results: dict[str, Any] = {}
+        for kw in keywords:
+            ok, out = self._run(["termux-sensor", "-s", kw, "-n", "1"], timeout=10)
+            if ok and out:
+                try:
+                    data = json.loads(out)
+                    for name, payload in data.items():
+                        results[name] = payload.get("values", payload)
+                except json.JSONDecodeError:
+                    results[kw] = out
+        return results
+
+    def read_accelerometer_sample(self) -> tuple[float, float, float] | None:
+        """Lee una muestra rápida (x, y, z) del acelerómetro en m/s²."""
+        if self.simulated:
+            return (0.01, 0.02, 9.81)
+        ok, out = self._run(["termux-sensor", "-s", "accelerometer", "-n", "1"], timeout=6)
+        if not ok or not out:
+            return None
+        try:
+            data = json.loads(out)
+            for payload in data.values():
+                vals = payload.get("values")
+                if isinstance(vals, list) and len(vals) >= 3:
+                    return (float(vals[0]), float(vals[1]), float(vals[2]))
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
+    def cleanup_temp(self, max_age_sec: int = 3600) -> None:
+        """Elimina fotos/audios temporales antiguos para no llenar los 64 GB."""
+        now = time.time()
+        for item in self.tmp_dir.glob("*"):
+            try:
+                if item.is_file() and (now - item.stat().st_mtime) > max_age_sec:
+                    item.unlink()
+            except OSError:
+                pass
