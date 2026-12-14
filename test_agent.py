@@ -97,6 +97,10 @@ class TestHardwareAgentAndDashboard(unittest.TestCase):
         self.assertTrue(hw.set_torch(True))
         self.assertTrue(hw.speak("Hola"))
         self.assertTrue(hw.trigger_deterrent("Alerta de prueba", flashes=2))
+        self.assertTrue(hw.is_dark(lux_override=5.0))
+        self.assertFalse(hw.is_dark(lux_override=120.0))
+        self.assertTrue(hw.is_dark(hour_override=22))
+        self.assertFalse(hw.is_dark(hour_override=14))
 
     def test_agent_level1_tools_and_web_dashboard(self) -> None:
         os.environ["GEMINI_API_KEY"] = "test_key"

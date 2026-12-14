@@ -135,6 +135,8 @@ class MotoSentinelAgent:
         self.hw = MotoHardware(
             tts_language=os.getenv("TTS_LANGUAGE", "es"),
             camera_id=os.getenv("CAMERA_ID", "0"),
+            auto_flash_at_night=env_bool("AUTO_FLASH_AT_NIGHT", True),
+            auto_flash_lux_threshold=float(os.getenv("AUTO_FLASH_LUX_THRESHOLD", "15.0")),
         )
         self.brain = GeminiBrain(
             api_key=gemini_key,

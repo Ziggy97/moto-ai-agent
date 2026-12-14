@@ -394,7 +394,9 @@ class LocalWebDashboard:
                 photo: Path | None = self.agent.latest_photo
                 if fresh or not photo or not photo.exists():
                     async with self._cam_lock:
-                        photo = await asyncio.to_thread(self.agent.hw.take_photo, "web_snapshot.jpg")
+                        photo = await asyncio.to_thread(
+                            self.agent.hw.take_photo, "web_snapshot.jpg", None, False
+                        )
                         if photo:
                             self.agent.latest_photo = photo
                 if photo and photo.exists():

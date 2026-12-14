@@ -24,9 +24,17 @@ def is_termux_available() -> bool:
 class MotoHardware:
     """Controla cámara, micrófono, parlante, linterna y sensores vía Termux:API."""
 
-    def __init__(self, tts_language: str = "es", camera_id: str = "0") -> None:
+    def __init__(
+        self,
+        tts_language: str = "es",
+        camera_id: str = "0",
+        auto_flash_at_night: bool = True,
+        auto_flash_lux_threshold: float = 15.0,
+    ) -> None:
         self.tts_language = tts_language
         self.camera_id = str(camera_id)
+        self.auto_flash_at_night = auto_flash_at_night
+        self.auto_flash_lux_threshold = auto_flash_lux_threshold
         self.simulated = not is_termux_available()
         self.tmp_dir = Path(tempfile.gettempdir()) / "moto_ai_agent"
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -87,21 +95,69 @@ class MotoHardware:
         except json.JSONDecodeError:
             return {"error": f"Salida inválida: {out}"}
 
-    def take_photo(self, filename: str | None = None, camera_id: str | None = None) -> Path | None:
-        """Toma una foto con la cámara trasera (0) o frontal (1)."""
+    def read_light_lux(self) -> float | None:
+        """Lee el sensor físico de luz ambiental en lux (None si no está disponible)."""
+        if self.simulated:
+            return None
+        ok, out = self._run(["termux-sensor", "-s", "light", "-n", "1"], timeout=5)
+        if not ok or not out:
+            return None
+        try:
+            data = json.loads(out)
+            for payload in data.values():
+                vals = payload.get("values")
+                if isinstance(vals, list) and vals:
+                    return float(vals[0])
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
+    def is_dark(self, hour_override: int | None = None, lux_override: float | None = None) -> bool:
+        """
+        Determina si el ambiente está oscuro / es de noche:
+        1) Primero consulta el sensor físico de luz (< auto_flash_lux_threshold lux).
+        2) Si no responde, usa la hora local (19:00 a 05:59).
+        """
+        lux = lux_override if lux_override is not None else self.read_light_lux()
+        if lux is not None:
+            return lux < self.auto_flash_lux_threshold
+        hour = hour_override if hour_override is not None else time.localtime().tm_hour
+        return hour >= 19 or hour < 6
+
+    def take_photo(
+        self,
+        filename: str | None = None,
+        camera_id: str | None = None,
+        auto_flash: bool | None = None,
+    ) -> Path | None:
+        """Toma una foto con la cámara trasera (0) o frontal (1), con flash automático si está oscuro."""
         cam = str(camera_id if camera_id is not None else self.camera_id)
         target = self.tmp_dir / (filename or f"photo_{int(time.time())}.jpg")
         if target.exists():
             target.unlink()
 
-        if self.simulated:
-            target.write_bytes(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9")
-            return target
+        use_auto_flash = self.auto_flash_at_night if auto_flash is None else auto_flash
+        flashed = False
+        if use_auto_flash and cam == "0" and self.is_dark():
+            self.set_torch(True)
+            flashed = True
+            if not self.simulated:
+                time.sleep(0.35)
 
-        ok, _ = self._run(["termux-camera-photo", "-c", cam, str(target)], timeout=25)
-        if ok and target.exists() and target.stat().st_size > 0:
-            return target
-        return None
+        try:
+            if self.simulated:
+                target.write_bytes(
+                    b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+                )
+                return target
+
+            ok, _ = self._run(["termux-camera-photo", "-c", cam, str(target)], timeout=25)
+            if ok and target.exists() and target.stat().st_size > 0:
+                return target
+            return None
+        finally:
+            if flashed:
+                self.set_torch(False)
 
     def set_torch(self, on: bool) -> bool:
         """Enciende o apaga el flash LED trasero."""
