@@ -1,12 +1,12 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# Instalador automático de MotoSentinel 24/7 para Motorola Moto G9 Play (Termux)
+# Instalador automático de MotoSentinel 24/7 (Nivel 1) para Motorola Moto G9 Play (Termux)
 set -e
 
 echo "=== 1. Actualizando paquetes de Termux ==="
-pkg update -y && pkg upgrade -y
+pkg update -y && pkg upgrade -y -o Dpkg::Options::="--force-confnew"
 
-echo "=== 2. Instalando Python, Pillow, Termux:API, OpenSSH y tmux ==="
-pkg install -y python python-pillow termux-api openssh tmux
+echo "=== 2. Instalando Python, Pillow, ffmpeg, Termux:API, OpenSSH y tmux ==="
+pkg install -y python python-pillow ffmpeg termux-api openssh tmux
 
 echo "=== 3. Instalando httpx (cliente ligero sin compilación C/Rust) ==="
 pip install --upgrade pip httpx

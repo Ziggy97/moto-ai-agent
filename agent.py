@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """
-MotoSentinel 24/7 — Agente IA híbrido para Motorola Moto G9 Play (Termux).
+MotoSentinel 24/7 — Agente IA híbrido Nivel 1 para Motorola Moto G9 Play (Termux).
 
 Combina en un solo servicio ligero:
-1. Bot de Telegram con IA conversacional y Function Calling.
-2. Centinela de cámara híbrido (detección local de movimiento -> análisis visual con Gemini).
-3. Asistente de voz manos libres (escucha por micrófono -> responde por parlante).
-4. Monitor sísmico / de vibraciones y guardián térmico de batería 24/7.
+1. Bot de Telegram con IA conversacional (texto + notas de voz) y Function Calling.
+2. Centinela de cámara híbrido (movimiento local -> análisis visual con Gemini).
+3. Sirena hablada + flash estroboscópico disuasivo (manual o automático ante personas).
+4. Auto-armado por presencia Wi-Fi (arma al salir, desarma al llegar).
+5. Vigilancia acústica 24/7 (decibelios locales con ffmpeg -> análisis de audio con Gemini).
+6. Monitor sísmico / de vibraciones y guardián térmico de batería 24/7.
+7. Panel web local en vivo (http://<IP>:8080) para cámara, estado y controles.
 """
 
 from __future__ import annotations
@@ -16,7 +19,6 @@ import json
 import logging
 import os
 import signal
-import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -24,8 +26,15 @@ from typing import Any
 import httpx
 
 from brain import GeminiBrain
-from detectors import BatteryGuardian, LocalMotionDetector, LocalSeismicDetector
+from detectors import (
+    BatteryGuardian,
+    LocalAcousticDetector,
+    LocalMotionDetector,
+    LocalSeismicDetector,
+    PresenceTracker,
+)
 from hardware import MotoHardware
+from web_dashboard import LocalWebDashboard
 
 logging.basicConfig(
     level=logging.INFO,
@@ -74,7 +83,6 @@ class TelegramClient:
         return data.get("result", []) if data.get("ok") else []
 
     async def send_message(self, chat_id: int, text: str) -> None:
-        # Divide mensajes largos de más de 4000 caracteres
         for i in range(0, len(text), 4000):
             await self.client.post(
                 f"{self.base_url}/sendMessage",
@@ -87,6 +95,14 @@ class TelegramClient:
                 f"{self.base_url}/sendPhoto",
                 data={"chat_id": str(chat_id), "caption": caption[:1000]},
                 files={"photo": (photo_path.name, fh, "image/jpeg")},
+            )
+
+    async def send_audio(self, chat_id: int, audio_path: Path, caption: str = "") -> None:
+        with audio_path.open("rb") as fh:
+            await self.client.post(
+                f"{self.base_url}/sendAudio",
+                data={"chat_id": str(chat_id), "caption": caption[:1000]},
+                files={"audio": (audio_path.name, fh, "audio/mp4")},
             )
 
     async def download_file(self, file_id: str, dest: Path) -> Path | None:
@@ -102,7 +118,7 @@ class TelegramClient:
 
 
 class MotoSentinelAgent:
-    """Orquestador principal 24/7."""
+    """Orquestador principal 24/7 con todas las funciones del Nivel 1."""
 
     def __init__(self) -> None:
         gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -125,13 +141,37 @@ class MotoSentinelAgent:
         )
         self.tg = TelegramClient(tg_token)
 
+        # Modos 24/7
         self.sentinel_enabled = env_bool("ENABLE_SENTINEL_CAMERA", False)
         self.sentinel_interval = float(os.getenv("SENTINEL_INTERVAL_SEC", "15"))
+        self.deterrent_enabled = env_bool("ENABLE_DETERRENT", False)
+        self.deterrent_message = os.getenv(
+            "DETERRENT_MESSAGE",
+            "Atención. Movimiento detectado. Grabación de seguridad en curso.",
+        )
+
+        self.acoustic_enabled = env_bool("ENABLE_ACOUSTIC_MONITOR", False)
+        self.acoustic_clip_sec = int(os.getenv("ACOUSTIC_CLIP_SEC", "4"))
+
+        self.presence_enabled = env_bool("ENABLE_PRESENCE_AUTO_ARM", False)
+        self.presence_target_ip = os.getenv("PRESENCE_TARGET_IP", "").strip()
+        self.presence_interval_sec = float(os.getenv("PRESENCE_CHECK_INTERVAL_SEC", "60"))
+
         self.seismic_enabled = env_bool("ENABLE_SEISMIC_MONITOR", True)
         self.battery_guard_enabled = env_bool("ENABLE_BATTERY_GUARD", True)
 
+        self.web_enabled = env_bool("ENABLE_WEB_DASHBOARD", True)
+        self.web_port = int(os.getenv("WEB_DASHBOARD_PORT", "8080"))
+
+        # Detectores locales
         self.motion_detector = LocalMotionDetector(
             threshold=float(os.getenv("MOTION_THRESHOLD", "18.0"))
+        )
+        self.acoustic_detector = LocalAcousticDetector(
+            threshold_db=float(os.getenv("ACOUSTIC_THRESHOLD_DB", "-22.0"))
+        )
+        self.presence_tracker = PresenceTracker(
+            miss_threshold=int(os.getenv("PRESENCE_MISS_THRESHOLD", "3"))
         )
         self.seismic_detector = LocalSeismicDetector(
             threshold_ms2=float(os.getenv("SEISMIC_THRESHOLD_G", "1.8"))
@@ -143,13 +183,62 @@ class MotoSentinelAgent:
         )
 
         self.running = True
+        self.latest_photo: Path | None = None
+        self.last_event: str = "Sin alertas"
         self._last_seismic_alert = 0.0
+        self._last_acoustic_alert = 0.0
+        self._mic_lock = asyncio.Lock()
         self._background_tasks: set[asyncio.Task[Any]] = set()
+        self.web = LocalWebDashboard(self, port=self.web_port) if self.web_enabled else None
 
     def _spawn(self, coro: Any) -> None:
         task = asyncio.create_task(coro)
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
+
+    def _record_event(self, text: str) -> None:
+        stamp = time.strftime("%H:%M:%S")
+        self.last_event = f"[{stamp}] {text[:80]}"
+
+    async def get_public_status(self) -> dict[str, Any]:
+        batt = await asyncio.to_thread(self.hw.get_battery_status)
+        return {
+            "battery": batt,
+            "local_ip": self.hw.get_local_ip(),
+            "web_url": f"http://{self.hw.get_local_ip()}:{self.web_port}" if self.web_enabled else None,
+            "sentinel_camera": self.sentinel_enabled,
+            "deterrent_enabled": self.deterrent_enabled,
+            "acoustic_monitor": self.acoustic_enabled,
+            "presence_enabled": self.presence_enabled,
+            "presence_target_ip": self.presence_target_ip,
+            "presence_home": self.presence_tracker.is_home,
+            "seismic_monitor": self.seismic_enabled,
+            "last_event": self.last_event,
+            "simulated_hw": self.hw.simulated,
+        }
+
+    async def handle_web_action(self, action: str) -> str:
+        """Ejecuta acciones rápidas desde el panel web local."""
+        if action == "sentinel":
+            self.sentinel_enabled = not self.sentinel_enabled
+            return f"Centinela {'ACTIVADO' if self.sentinel_enabled else 'DESACTIVADO'}"
+        if action == "deterrent":
+            self.deterrent_enabled = not self.deterrent_enabled
+            return f"Alarma disuasiva {'ACTIVADA' if self.deterrent_enabled else 'DESACTIVADA'}"
+        if action == "acoustic":
+            self.acoustic_enabled = not self.acoustic_enabled
+            return f"Vigilancia acústica {'ACTIVADA' if self.acoustic_enabled else 'DESACTIVADA'}"
+        if action == "torch_on":
+            await asyncio.to_thread(self.hw.set_torch, True)
+            return "Linterna encendida"
+        if action == "torch_off":
+            await asyncio.to_thread(self.hw.set_torch, False)
+            return "Linterna apagada"
+        if action == "alarm_now":
+            self._record_event("Sirena activada desde panel web")
+            await asyncio.to_thread(self.hw.trigger_deterrent, self.deterrent_message)
+            return "Sirena + flash ejecutados"
+        return f"Acción desconocida: {action}"
 
     async def handle_tool_call(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         """Ejecuta acciones físicas en el Moto G9 Play solicitadas por Gemini."""
@@ -166,6 +255,7 @@ class MotoSentinelAgent:
                 await asyncio.to_thread(self.hw.set_torch, False)
             if not photo:
                 return {"ok": False, "error": "No se pudo capturar la foto."}
+            self.latest_photo = photo
             description = await self.brain.analyze_image(photo, question)
             await self.tg.send_photo(self.owner_id, photo, caption=description)
             return {"ok": True, "description": description}
@@ -180,20 +270,38 @@ class MotoSentinelAgent:
             ok = await asyncio.to_thread(self.hw.speak, text)
             return {"ok": ok, "spoken": text}
 
-        if name == "get_device_status":
-            batt = await asyncio.to_thread(self.hw.get_battery_status)
-            sensors = await asyncio.to_thread(self.hw.read_sensors)
-            return {
-                "battery": batt,
-                "sensors": sensors,
-                "sentinel_camera": self.sentinel_enabled,
-                "seismic_monitor": self.seismic_enabled,
-                "simulated_hw": self.hw.simulated,
-            }
+        if name == "trigger_alarm":
+            msg = str(args.get("message") or self.deterrent_message)
+            self._record_event("Sirena disuasiva disparada")
+            ok = await asyncio.to_thread(self.hw.trigger_deterrent, msg)
+            return {"ok": ok, "message": msg}
+
+        if name == "toggle_deterrent":
+            self.deterrent_enabled = bool(args.get("enabled", False))
+            return {"ok": True, "deterrent_enabled": self.deterrent_enabled}
 
         if name == "toggle_sentinel":
             self.sentinel_enabled = bool(args.get("enabled", False))
             return {"ok": True, "sentinel_camera": self.sentinel_enabled}
+
+        if name == "toggle_acoustic_monitor":
+            self.acoustic_enabled = bool(args.get("enabled", False))
+            return {"ok": True, "acoustic_monitor": self.acoustic_enabled}
+
+        if name == "configure_presence":
+            self.presence_enabled = bool(args.get("enabled", False))
+            if args.get("target_ip"):
+                self.presence_target_ip = str(args["target_ip"]).strip()
+            return {
+                "ok": True,
+                "presence_enabled": self.presence_enabled,
+                "presence_target_ip": self.presence_target_ip,
+            }
+
+        if name == "get_device_status":
+            status = await self.get_public_status()
+            status["sensors"] = await asyncio.to_thread(self.hw.read_sensors)
+            return status
 
         if name == "schedule_reminder":
             minutes = max(0.1, float(args.get("minutes", 1)))
@@ -207,21 +315,28 @@ class MotoSentinelAgent:
         await asyncio.sleep(delay_sec)
         if not self.running:
             return
+        self._record_event(f"Recordatorio: {message}")
         await self.tg.send_message(self.owner_id, f"⏰ Recordatorio: {message}")
         await asyncio.to_thread(self.hw.vibrate, 500)
         await asyncio.to_thread(self.hw.speak, f"Recordatorio: {message}")
 
     async def _handle_command(self, text: str) -> str | None:
-        cmd = text.split()[0].lower()
+        parts = text.split()
+        cmd = parts[0].lower()
+
         if cmd in {"/start", "/help", "/ayuda"}:
             return (
-                "🤖 MotoSentinel 24/7 activo en tu Moto G9 Play.\n\n"
-                "Puedes hablarme en lenguaje natural (texto o nota de voz) o usar comandos rápidos:\n"
+                "🤖 MotoSentinel 24/7 (Nivel 1 Completo) activo en tu Moto G9 Play.\n\n"
+                "Puedes hablarme normal (texto o nota de voz) o usar comandos:\n"
                 "• /foto — Toma una foto y la analiza con IA\n"
-                "• /centinela on|off — Activa o desactiva vigilancia por movimiento\n"
-                "• /escuchar [seg] — Escucha por el micrófono del Moto y responde por el parlante\n"
+                "• /centinela on|off — Vigilancia por movimiento local\n"
+                "• /alarma on|off|probar — Sirena hablada + flash disuasivo\n"
+                "• /oido on|off — Vigilancia acústica 24/7 (golpes, ladridos, alarmas)\n"
+                "• /presencia <IP>|on|off — Auto-armado Wi-Fi al salir de casa\n"
+                "• /escuchar [seg] — Escucha por el micrófono y responde por parlante\n"
                 "• /hablar <texto> — Dice algo en voz alta por el parlante\n"
-                "• /linterna on|off — Enciende o apaga el flash LED\n"
+                "• /linterna on|off — Flash LED\n"
+                "• /panel — URL del panel web en vivo\n"
                 "• /estado — Batería, temperatura y sensores"
             )
 
@@ -233,16 +348,61 @@ class MotoSentinelAgent:
             return None if res.get("ok") else f"Error: {res.get('error')}"
 
         if cmd == "/centinela":
-            parts = text.split()
             if len(parts) >= 2:
                 self.sentinel_enabled = parts[1].lower() in {"on", "1", "si", "sí", "true"}
             else:
                 self.sentinel_enabled = not self.sentinel_enabled
-            estado = "ACTIVADO 👁️" if self.sentinel_enabled else "DESACTIVADO"
-            return f"Modo centinela de cámara: {estado}"
+            return f"👁️ Modo centinela de cámara: {'ACTIVADO' if self.sentinel_enabled else 'DESACTIVADO'}"
+
+        if cmd == "/alarma":
+            arg = parts[1].lower() if len(parts) >= 2 else ""
+            if arg in {"probar", "test", "ahora", "ya"}:
+                await self.handle_tool_call("trigger_alarm", {})
+                return "🚨 Sirena hablada + flash estroboscópico ejecutados."
+            if arg in {"on", "1", "si", "sí", "true"}:
+                self.deterrent_enabled = True
+            elif arg in {"off", "0", "no", "false"}:
+                self.deterrent_enabled = False
+            else:
+                self.deterrent_enabled = not self.deterrent_enabled
+            return (
+                f"🚨 Alarma disuasiva automática (cuando el centinela ve una persona): "
+                f"{'ACTIVADA' if self.deterrent_enabled else 'DESACTIVADA'}\n"
+                "(Usa /alarma probar para dispararla ahora mismo)"
+            )
+
+        if cmd == "/oido":
+            if len(parts) >= 2:
+                self.acoustic_enabled = parts[1].lower() in {"on", "1", "si", "sí", "true"}
+            else:
+                self.acoustic_enabled = not self.acoustic_enabled
+            return f"🎙️ Vigilancia acústica 24/7: {'ACTIVADA' if self.acoustic_enabled else 'DESACTIVADA'}"
+
+        if cmd == "/presencia":
+            if len(parts) >= 2:
+                arg = parts[1].lower()
+                if arg in {"on", "1", "si", "sí", "true"}:
+                    self.presence_enabled = True
+                elif arg in {"off", "0", "no", "false"}:
+                    self.presence_enabled = False
+                else:
+                    self.presence_target_ip = parts[1].strip()
+                    self.presence_enabled = True
+            else:
+                self.presence_enabled = not self.presence_enabled
+            ip_txt = self.presence_target_ip or "(sin IP — usa /presencia 192.168.1.XX)"
+            return (
+                f"🏠 Auto-armado por presencia Wi-Fi: {'ACTIVADO' if self.presence_enabled else 'DESACTIVADO'}\n"
+                f"IP monitoreada: {ip_txt}"
+            )
+
+        if cmd == "/panel":
+            ip = self.hw.get_local_ip()
+            if not self.web_enabled:
+                return "El panel web está desactivado en .env (ENABLE_WEB_DASHBOARD=false)."
+            return f"🌐 Panel web en vivo (desde tu Wi-Fi):\nhttp://{ip}:{self.web_port}"
 
         if cmd == "/linterna":
-            parts = text.split()
             on = len(parts) < 2 or parts[1].lower() in {"on", "1", "si", "sí", "true"}
             await asyncio.to_thread(self.hw.set_torch, on)
             return f"🔦 Linterna {'encendida' if on else 'apagada'}."
@@ -255,11 +415,11 @@ class MotoSentinelAgent:
             return f"🔊 Dije en voz alta: {msg}"
 
         if cmd == "/escuchar":
-            parts = text.split()
             secs = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 6
             secs = max(2, min(secs, 20))
             await self.tg.send_message(self.owner_id, f"🎙️ Escuchando {secs}s por el micrófono...")
-            audio = await asyncio.to_thread(self.hw.record_audio, secs)
+            async with self._mic_lock:
+                audio = await asyncio.to_thread(self.hw.record_audio, secs)
             if not audio:
                 return "No pude grabar audio del micrófono."
             reply = await self.brain.chat(
@@ -324,12 +484,13 @@ class MotoSentinelAgent:
                 await asyncio.sleep(5)
 
     async def sentinel_camera_loop(self) -> None:
-        """Bucle híbrido: compara frames localmente y solo llama a Gemini si hay movimiento."""
+        """Bucle híbrido: movimiento local -> Gemini -> sirena/flash si hay persona."""
         while self.running:
             try:
                 if self.sentinel_enabled:
                     photo = await asyncio.to_thread(self.hw.take_photo, "sentinel_latest.jpg")
                     if photo:
+                        self.latest_photo = photo
                         moved, score = await asyncio.to_thread(
                             self.motion_detector.check_motion, photo
                         )
@@ -338,12 +499,27 @@ class MotoSentinelAgent:
                             desc = await self.brain.analyze_image(
                                 photo,
                                 "Se detectó movimiento en la cámara de seguridad. "
-                                "Describe brevemente qué o quién aparece y si parece relevante.",
+                                "Si ves una persona humana, empieza tu respuesta exactamente con [PERSONA]. "
+                                "Luego describe brevemente qué o quién aparece.",
                             )
+                            has_person = "[PERSONA]" in desc.upper()
+                            self._record_event(f"Movimiento: {desc}")
+
+                            if has_person and self.deterrent_enabled:
+                                log.info("Persona detectada con disuasivo activo -> disparando sirena")
+                                self._spawn(
+                                    asyncio.to_thread(
+                                        self.hw.trigger_deterrent, self.deterrent_message
+                                    )
+                                )
+                                prefix = f"🚨 PERSONA DETECTADA + SIRENA (nivel {score}): "
+                            else:
+                                prefix = f"🚨 Movimiento (nivel {score}): "
+
                             await self.tg.send_photo(
                                 self.owner_id,
                                 photo,
-                                caption=f"🚨 Movimiento (nivel {score}): {desc}",
+                                caption=f"{prefix}{desc}",
                             )
                 await asyncio.sleep(self.sentinel_interval)
             except asyncio.CancelledError:
@@ -351,6 +527,75 @@ class MotoSentinelAgent:
             except Exception as exc:  # noqa: BLE001
                 log.warning("Error en sentinel_camera_loop: %s", exc)
                 await asyncio.sleep(10)
+
+    async def acoustic_monitor_loop(self) -> None:
+        """Vigilancia acústica híbrida: mide dBFS localmente y solo llama a Gemini ante ruidos fuertes."""
+        while self.running:
+            try:
+                if self.acoustic_enabled:
+                    async with self._mic_lock:
+                        clip = await asyncio.to_thread(
+                            self.hw.record_audio,
+                            self.acoustic_clip_sec,
+                            "acoustic_latest.m4a",
+                        )
+                    if clip:
+                        loud, db = await asyncio.to_thread(
+                            self.acoustic_detector.check_audio, clip
+                        )
+                        now = time.time()
+                        if loud and (now - self._last_acoustic_alert) > 20:
+                            self._last_acoustic_alert = now
+                            log.info("Ruido fuerte detectado localmente (%.1f dBFS)", db)
+                            analysis = await self.brain.analyze_audio(
+                                clip,
+                                "Se detectó un pico de sonido fuerte en casa. "
+                                "Identifica brevemente qué sonido es (golpe en puerta, ladrido, "
+                                "rotura de vidrio, alarma, voz o ruido normal) y si parece una alerta.",
+                            )
+                            self._record_event(f"Audio ({db} dB): {analysis}")
+                            await self.tg.send_audio(
+                                self.owner_id,
+                                clip,
+                                caption=f"🔊 Ruido fuerte ({db} dBFS): {analysis}",
+                            )
+                await asyncio.sleep(3.0)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Error en acoustic_monitor_loop: %s", exc)
+                await asyncio.sleep(10)
+
+    async def presence_loop(self) -> None:
+        """Auto-arma el centinela cuando tu celular principal sale del Wi-Fi y lo desarma al volver."""
+        while self.running:
+            try:
+                if self.presence_enabled and self.presence_target_ip:
+                    reachable = await asyncio.to_thread(
+                        self.hw.ping_host, self.presence_target_ip, 2
+                    )
+                    transition = self.presence_tracker.update(reachable)
+                    if transition == "left":
+                        self.sentinel_enabled = True
+                        self._record_event("Auto-armado (saliste de casa)")
+                        await self.tg.send_message(
+                            self.owner_id,
+                            "🏠 Detecté que saliste de casa (Wi-Fi). "
+                            "Modo Centinela ACTIVADO automáticamente 👁️.",
+                        )
+                    elif transition == "arrived":
+                        self.sentinel_enabled = False
+                        self._record_event("Auto-desarmado (llegaste a casa)")
+                        await self.tg.send_message(
+                            self.owner_id,
+                            "🏠 ¡Bienvenido de vuelta! Modo Centinela DESACTIVADO automáticamente.",
+                        )
+                await asyncio.sleep(self.presence_interval_sec)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Error en presence_loop: %s", exc)
+                await asyncio.sleep(15)
 
     async def sensors_and_battery_loop(self) -> None:
         """Vigila vibraciones/sismos y temperatura de batería sin gastar API."""
@@ -364,6 +609,7 @@ class MotoSentinelAgent:
                         now = time.time()
                         if alert and (now - self._last_seismic_alert) > 30:
                             self._last_seismic_alert = now
+                            self._record_event(f"Vibración Δ={delta} m/s²")
                             await self.tg.send_message(
                                 self.owner_id,
                                 f"🌋 Vibración fuerte detectada en el Moto G9 Play (Δ={delta} m/s²).",
@@ -373,6 +619,7 @@ class MotoSentinelAgent:
                     batt = await asyncio.to_thread(self.hw.get_battery_status)
                     warning = self.battery_guardian.evaluate(batt)
                     if warning:
+                        self._record_event(warning)
                         await self.tg.send_message(self.owner_id, warning)
                     await asyncio.to_thread(self.hw.cleanup_temp)
 
@@ -386,11 +633,21 @@ class MotoSentinelAgent:
 
     async def run(self) -> None:
         self.hw.acquire_wake_lock()
-        log.info("MotoSentinel 24/7 iniciado (hardware simulado=%s)", self.hw.simulated)
+        log.info("MotoSentinel 24/7 Nivel 1 iniciado (hardware simulado=%s)", self.hw.simulated)
+
+        if self.web:
+            try:
+                await self.web.start()
+            except OSError as exc:
+                log.warning("No se pudo iniciar el panel web en puerto %d: %s", self.web_port, exc)
+
+        ip = self.hw.get_local_ip()
+        panel_line = f"\n🌐 Panel en vivo (Wi-Fi): http://{ip}:{self.web_port}" if self.web_enabled else ""
         try:
             await self.tg.send_message(
                 self.owner_id,
-                "🟢 MotoSentinel 24/7 en línea desde tu Moto G9 Play. Escribe /ayuda para ver comandos.",
+                f"🟢 MotoSentinel 24/7 (Nivel 1) en línea desde tu Moto G9 Play.{panel_line}\n"
+                "Escribe /ayuda para ver todos los comandos.",
             )
         except Exception as exc:  # noqa: BLE001
             log.warning("No se pudo enviar saludo inicial a Telegram: %s", exc)
@@ -398,6 +655,8 @@ class MotoSentinelAgent:
         tasks = [
             asyncio.create_task(self.telegram_loop()),
             asyncio.create_task(self.sentinel_camera_loop()),
+            asyncio.create_task(self.acoustic_monitor_loop()),
+            asyncio.create_task(self.presence_loop()),
             asyncio.create_task(self.sensors_and_battery_loop()),
         ]
         try:
@@ -406,6 +665,8 @@ class MotoSentinelAgent:
             self.running = False
             for t in tasks:
                 t.cancel()
+            if self.web:
+                await self.web.stop()
             await self.brain.close()
             await self.tg.close()
             self.hw.release_wake_lock()

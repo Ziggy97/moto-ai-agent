@@ -7,8 +7,8 @@ Incluye modo simulación automático si se ejecuta fuera de Android/Termux
 from __future__ import annotations
 
 import json
-import os
 import shutil
+import socket
 import subprocess
 import tempfile
 import time
@@ -59,6 +59,15 @@ class MotoHardware:
         ok, _ = self._run(["termux-wake-unlock"], timeout=5)
         return ok
 
+    def get_local_ip(self) -> str:
+        """Devuelve la IP local Wi-Fi del Moto G9 Play."""
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(("8.8.8.8", 80))
+                return str(s.getsockname()[0])
+        except OSError:
+            return "127.0.0.1"
+
     def get_battery_status(self) -> dict[str, Any]:
         """Lee porcentaje, temperatura, estado de carga y salud de la batería."""
         if self.simulated:
@@ -86,7 +95,6 @@ class MotoHardware:
             target.unlink()
 
         if self.simulated:
-            # Genera un archivo JPEG mínimo o PNG dummy para pruebas locales
             target.write_bytes(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9")
             return target
 
@@ -121,8 +129,36 @@ class MotoHardware:
         )
         return ok
 
+    def trigger_deterrent(
+        self,
+        message: str = "Atención. Movimiento detectado. Grabación de seguridad en curso.",
+        flashes: int = 6,
+    ) -> bool:
+        """Activa sirena hablada + estroboscópico con el flash LED + vibración."""
+        self.vibrate(600)
+        # Dispara el aviso hablado en paralelo al parpadeo si no es simulado
+        if not self.simulated:
+            try:
+                subprocess.Popen(
+                    ["termux-tts-speak", "-l", self.tts_language, message[:400]],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                pass
+
+        for _ in range(max(1, min(flashes, 12))):
+            self.set_torch(True)
+            time.sleep(0.18 if not self.simulated else 0.01)
+            self.set_torch(False)
+            time.sleep(0.15 if not self.simulated else 0.01)
+
+        if self.simulated:
+            self.speak(message)
+        return True
+
     def record_audio(self, seconds: int = 6, filename: str | None = None) -> Path | None:
-        """Graba audio del micrófono en formato WAV/M4A."""
+        """Graba audio del micrófono en formato M4A (AAC)."""
         target = self.tmp_dir / (filename or f"audio_{int(time.time())}.m4a")
         if target.exists():
             target.unlink()
@@ -131,7 +167,6 @@ class MotoHardware:
             target.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
             return target
 
-        # Detiene cualquier grabación anterior colgada
         self._run(["termux-microphone-record", "-q"], timeout=5)
         ok, _ = self._run(
             [
@@ -157,6 +192,16 @@ class MotoHardware:
         if target.exists() and target.stat().st_size > 0:
             return target
         return None
+
+    def ping_host(self, ip: str, timeout_sec: int = 2) -> bool:
+        """Verifica si un dispositivo (ej. tu celular principal) responde en la red Wi-Fi."""
+        ip = ip.strip()
+        if not ip:
+            return False
+        if self.simulated:
+            return True
+        ok, _ = self._run(["ping", "-c", "1", "-W", str(timeout_sec), ip], timeout=timeout_sec + 3)
+        return ok
 
     def read_sensors(self, sensor_keywords: list[str] | None = None) -> dict[str, Any]:
         """Lee sensores físicos (acelerómetro, luz ambiental, proximidad)."""

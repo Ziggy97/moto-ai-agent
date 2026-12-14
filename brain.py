@@ -5,8 +5,8 @@ Cerebro IA multimodal usando la API REST de Google Gemini vía httpx
 Soporta:
 - Chat con memoria corta
 - Visión por cámara (analizar fotos del Moto G9 Play)
-- Audio nativo (notas de voz de Telegram o micrófono del Moto G9 Play)
-- Function Calling (la IA decide cuándo usar linterna, cámara, parlante, sensores o recordatorios)
+- Audio nativo (notas de voz de Telegram o vigilancia acústica del micrófono)
+- Function Calling (linterna, cámara, parlante, sirena disuasiva, centinela, presencia, oído 24/7, recordatorios)
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from __future__ import annotations
 import base64
 from collections import deque
 from pathlib import Path
-from typing import Any, Callable, Awaitable
+from typing import Any, Awaitable, Callable
 
 import httpx
 
@@ -23,9 +23,9 @@ SYSTEM_INSTRUCTION = (
     "Motorola Moto G9 Play reciclado. Eres útil, directo, ingenioso y hablas en español. "
     "Tienes acceso real a los sensores y periféricos del teléfono mediante herramientas: "
     "cámara trasera de 48 MP, flash/linterna, parlante (TTS), micrófono, acelerómetro, "
-    "sensor de luz, estado de batería/temperatura, modo centinela y recordatorios. "
-    "Cuando el usuario pida una acción física (tomar foto, prender linterna, hablar en voz alta, "
-    "revisar sensores/batería, activar/desactivar centinela o crear un recordatorio), "
+    "sensor de luz, estado de batería/temperatura, modo centinela de cámara, sirena + flash disuasivo, "
+    "vigilancia acústica 24/7, auto-armado por presencia Wi-Fi y recordatorios. "
+    "Cuando el usuario pida una acción física o activar/desactivar modos de vigilancia, "
     "usa siempre la herramienta correspondiente."
 )
 
@@ -71,9 +71,28 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "get_device_status",
-        "description": "Lee batería, temperatura, acelerómetro, luz ambiental y estado de los modos 24/7.",
-        "parameters": {"type": "OBJECT", "properties": {}},
+        "name": "trigger_alarm",
+        "description": "Dispara ahora mismo la sirena hablada + flash estroboscópico disuasivo.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "message": {
+                    "type": "STRING",
+                    "description": "Mensaje disuasivo opcional a decir en voz alta.",
+                }
+            },
+        },
+    },
+    {
+        "name": "toggle_deterrent",
+        "description": "Activa o desactiva la sirena + flash automáticos cuando el centinela detecta una persona.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "enabled": {"type": "BOOLEAN", "description": "true para activar, false para desactivar."}
+            },
+            "required": ["enabled"],
+        },
     },
     {
         "name": "toggle_sentinel",
@@ -85,6 +104,34 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
             },
             "required": ["enabled"],
         },
+    },
+    {
+        "name": "toggle_acoustic_monitor",
+        "description": "Activa o desactiva la vigilancia acústica 24/7 (detecta ruidos fuertes, golpes, ladridos o alarmas).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "enabled": {"type": "BOOLEAN", "description": "true para activar, false para desactivar."}
+            },
+            "required": ["enabled"],
+        },
+    },
+    {
+        "name": "configure_presence",
+        "description": "Activa/desactiva el auto-armado por presencia Wi-Fi y opcionalmente cambia la IP del celular principal.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "enabled": {"type": "BOOLEAN", "description": "true para activar, false para desactivar."},
+                "target_ip": {"type": "STRING", "description": "IP local opcional del celular principal (ej. 192.168.1.45)."},
+            },
+            "required": ["enabled"],
+        },
+    },
+    {
+        "name": "get_device_status",
+        "description": "Lee batería, temperatura, acelerómetro, luz ambiental, IP del panel web y estado de los modos 24/7.",
+        "parameters": {"type": "OBJECT", "properties": {}},
     },
     {
         "name": "schedule_reminder",
@@ -164,7 +211,6 @@ class GeminiBrain:
         data = await self._post(payload)
         model_parts = self._extract_parts(data)
 
-        # Hasta 3 rondas de ejecución de herramientas si el modelo las solicita
         for _ in range(3):
             func_calls = [p["functionCall"] for p in model_parts if "functionCall" in p]
             if not func_calls or tool_handler is None:
@@ -213,3 +259,24 @@ class GeminiBrain:
         data = await self._post(payload)
         parts = self._extract_parts(data)
         return "\n".join(p["text"] for p in parts if "text" in p).strip() or "No pude describir la imagen."
+
+    async def analyze_audio(
+        self, audio_path: Path, prompt: str, mime_type: str = "audio/mp4"
+    ) -> str:
+        """Analiza un clip de audio capturado por la vigilancia acústica sin contaminar el historial."""
+        b64 = base64.b64encode(audio_path.read_bytes()).decode("ascii")
+        payload = {
+            "system_instruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"inline_data": {"mime_type": mime_type, "data": b64}},
+                        {"text": prompt},
+                    ],
+                }
+            ],
+        }
+        data = await self._post(payload)
+        parts = self._extract_parts(data)
+        return "\n".join(p["text"] for p in parts if "text" in p).strip() or "No pude identificar el sonido."

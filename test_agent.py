@@ -1,7 +1,8 @@
-"""Pruebas unitarias para MotoSentinel 24/7 (sin requerir Android ni claves reales)."""
+"""Pruebas unitarias para MotoSentinel 24/7 Nivel 1 (sin requerir Android ni claves reales)."""
 
 from __future__ import annotations
 
+import array
 import asyncio
 import os
 import tempfile
@@ -9,33 +10,55 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock
 
-from detectors import BatteryGuardian, LocalMotionDetector, LocalSeismicDetector
+import httpx
+
+from detectors import (
+    BatteryGuardian,
+    LocalAcousticDetector,
+    LocalMotionDetector,
+    LocalSeismicDetector,
+    PresenceTracker,
+)
 from hardware import MotoHardware
 
 
 class TestDetectors(unittest.TestCase):
     def test_seismic_detector_triggers_on_spike(self) -> None:
         det = LocalSeismicDetector(threshold_ms2=1.5)
-        # Línea base en reposo (~9.81 m/s²)
         alert, _ = det.check_sample((0.0, 0.0, 9.81))
         self.assertFalse(alert)
         alert, _ = det.check_sample((0.05, -0.02, 9.82))
         self.assertFalse(alert)
-        # Sacudida fuerte
         alert, delta = det.check_sample((3.5, 2.0, 12.2))
         self.assertTrue(alert)
         self.assertGreaterEqual(delta, 1.5)
 
+    def test_acoustic_rms_dbfs(self) -> None:
+        silence = array.array("h", [0] * 1000).tobytes()
+        loud = array.array("h", [12000, -12000] * 500).tobytes()
+        db_silence = LocalAcousticDetector.compute_rms_dbfs(silence)
+        db_loud = LocalAcousticDetector.compute_rms_dbfs(loud)
+        self.assertLess(db_silence, -80.0)
+        self.assertGreater(db_loud, -12.0)
+
+    def test_presence_tracker_transitions(self) -> None:
+        tr = PresenceTracker(miss_threshold=3)
+        self.assertIsNone(tr.update(True))
+        self.assertTrue(tr.is_home)
+        self.assertIsNone(tr.update(False))
+        self.assertIsNone(tr.update(False))
+        self.assertEqual(tr.update(False), "left")
+        self.assertFalse(tr.is_home)
+        self.assertEqual(tr.update(True), "arrived")
+        self.assertTrue(tr.is_home)
+
     def test_battery_guardian_alerts(self) -> None:
         guard = BatteryGuardian(max_temp_c=42.0, high_pct=85, low_pct=20)
         self.assertIsNone(guard.evaluate({"percentage": 50, "temperature": 30.0, "status": "DISCHARGING"}))
-        # Sobrecalentamiento
         msg = guard.evaluate({"percentage": 60, "temperature": 43.5, "status": "CHARGING"})
         self.assertIsNotNone(msg)
         self.assertIn("43.5", msg)
-        # No repite la misma alerta inmediatamente
         self.assertIsNone(guard.evaluate({"percentage": 61, "temperature": 43.6, "status": "CHARGING"}))
-        # Vuelve a normal y luego alerta de batería baja
         self.assertIsNone(guard.evaluate({"percentage": 50, "temperature": 31.0, "status": "DISCHARGING"}))
         low_msg = guard.evaluate({"percentage": 18, "temperature": 30.0, "status": "DISCHARGING"})
         self.assertIsNotNone(low_msg)
@@ -62,7 +85,7 @@ class TestDetectors(unittest.TestCase):
             self.assertGreaterEqual(score, 10.0)
 
 
-class TestHardwareAndAgent(unittest.TestCase):
+class TestHardwareAgentAndDashboard(unittest.TestCase):
     def test_simulated_hardware(self) -> None:
         hw = MotoHardware()
         self.assertTrue(hw.simulated)
@@ -73,33 +96,57 @@ class TestHardwareAndAgent(unittest.TestCase):
         self.assertTrue(photo.exists())
         self.assertTrue(hw.set_torch(True))
         self.assertTrue(hw.speak("Hola"))
+        self.assertTrue(hw.trigger_deterrent("Alerta de prueba", flashes=2))
 
-    def test_agent_tool_calls(self) -> None:
+    def test_agent_level1_tools_and_web_dashboard(self) -> None:
         os.environ["GEMINI_API_KEY"] = "test_key"
         os.environ["TELEGRAM_BOT_TOKEN"] = "123:test_token"
         os.environ["ALLOWED_TELEGRAM_USER_ID"] = "999999"
+        os.environ["WEB_DASHBOARD_PORT"] = "18089"
 
         from agent import MotoSentinelAgent
 
         agent = MotoSentinelAgent()
         agent.tg.send_photo = AsyncMock()
         agent.tg.send_message = AsyncMock()
-        agent.brain.analyze_image = AsyncMock(return_value="Veo un escritorio ordenado.")
+        agent.brain.analyze_image = AsyncMock(return_value="[PERSONA] Veo a alguien entrando.")
 
         async def run_checks() -> None:
-            res_torch = await agent.handle_tool_call("set_torch", {"on": True})
-            self.assertTrue(res_torch["ok"])
-            self.assertEqual(res_torch["torch"], "on")
+            # 1. Herramientas Nivel 1
+            res_det = await agent.handle_tool_call("toggle_deterrent", {"enabled": True})
+            self.assertTrue(res_det["deterrent_enabled"])
 
-            res_photo = await agent.handle_tool_call("take_photo_and_analyze", {"question": "¿Qué hay?"})
-            self.assertTrue(res_photo["ok"])
-            self.assertIn("escritorio", res_photo["description"])
-            agent.tg.send_photo.assert_awaited_once()
+            res_ac = await agent.handle_tool_call("toggle_acoustic_monitor", {"enabled": True})
+            self.assertTrue(res_ac["acoustic_monitor"])
 
-            res_status = await agent.handle_tool_call("get_device_status", {})
-            self.assertIn("battery", res_status)
-            self.assertIn("sensors", res_status)
+            res_pres = await agent.handle_tool_call(
+                "configure_presence", {"enabled": True, "target_ip": "192.168.1.50"}
+            )
+            self.assertTrue(res_pres["presence_enabled"])
+            self.assertEqual(res_pres["presence_target_ip"], "192.168.1.50")
 
+            res_alarm = await agent.handle_tool_call("trigger_alarm", {"message": "Prueba"})
+            self.assertTrue(res_alarm["ok"])
+
+            # 2. Panel web local
+            assert agent.web is not None
+            await agent.web.start()
+            async with httpx.AsyncClient() as client:
+                r_html = await client.get("http://127.0.0.1:18089/")
+                self.assertEqual(r_html.status_code, 200)
+                self.assertIn("MotoSentinel 24/7", r_html.text)
+
+                r_status = await client.get("http://127.0.0.1:18089/api/status")
+                self.assertEqual(r_status.status_code, 200)
+                data = r_status.json()
+                self.assertTrue(data["deterrent_enabled"])
+                self.assertTrue(data["acoustic_monitor"])
+
+                r_act = await client.post("http://127.0.0.1:18089/api/action/sentinel")
+                self.assertEqual(r_act.status_code, 200)
+                self.assertTrue(agent.sentinel_enabled)
+
+            await agent.web.stop()
             await agent.brain.close()
             await agent.tg.close()
 
