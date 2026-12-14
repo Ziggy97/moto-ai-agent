@@ -106,7 +106,7 @@ ToolHandler = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
 class GeminiBrain:
     """Cliente asíncrono ligero para Gemini con memoria y herramientas."""
 
-    def __init__(self, api_key: str, model: str = "gemini-2.5-flash") -> None:
+    def __init__(self, api_key: str, model: str = "gemini-3.5-flash-lite") -> None:
         self.api_key = api_key
         self.model = model
         self.history: deque[dict[str, Any]] = deque(maxlen=16)

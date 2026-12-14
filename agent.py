@@ -121,7 +121,7 @@ class MotoSentinelAgent:
         )
         self.brain = GeminiBrain(
             api_key=gemini_key,
-            model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+            model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
         )
         self.tg = TelegramClient(tg_token)
 
