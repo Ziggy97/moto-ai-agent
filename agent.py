@@ -382,7 +382,9 @@ class MotoSentinelAgent:
             if use_flash:
                 await asyncio.to_thread(self.hw.set_torch, True)
                 await asyncio.sleep(0.4)
-            photo = await asyncio.to_thread(self.hw.take_photo)
+            photo = await asyncio.to_thread(
+                self.hw.take_photo, None, None, False if use_flash else None
+            )
             if use_flash:
                 await asyncio.to_thread(self.hw.set_torch, False)
             if not photo:

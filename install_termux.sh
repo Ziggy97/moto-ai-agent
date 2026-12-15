@@ -18,14 +18,16 @@ if [ ! -f "$SCRIPT_DIR/.env" ]; then
     echo "Se creó $SCRIPT_DIR/.env — edítalo con tus claves antes de iniciar."
 fi
 
-echo "=== 5. Configurando arranque automático 24/7 (Termux:Boot) ==="
+echo "=== 5. Configurando arranque automático 24/7 con watchdog (Termux:Boot) ==="
 mkdir -p "$HOME/.termux/boot"
 cat > "$HOME/.termux/boot/start-motosentinel.sh" <<EOF
 #!/data/data/com.termux/files/usr/bin/bash
 termux-wake-lock
-sshd
-sleep 10
-tmux new-session -d -s motosentinel "cd $SCRIPT_DIR && python agent.py >> $SCRIPT_DIR/agent.log 2>&1"
+ssh-keygen -A >/dev/null 2>&1 || true
+sshd 2>/dev/null || true
+tmux kill-session -t motosentinel 2>/dev/null || true
+sleep 2
+tmux new-session -d -s motosentinel "cd $SCRIPT_DIR && while true; do if [ -f agent.log ] && [ \$(wc -c < agent.log) -gt 5242880 ]; then tail -n 500 agent.log > agent.log.tmp && mv agent.log.tmp agent.log; fi; python agent.py >> agent.log 2>&1; sleep 5; done"
 EOF
 chmod +x "$HOME/.termux/boot/start-motosentinel.sh"
 

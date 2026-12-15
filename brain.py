@@ -227,6 +227,7 @@ class GeminiBrain:
             parts.append({"text": user_text})
 
         self.history.append({"role": "user", "parts": parts})
+        history_len_before = len(self.history) - 1
 
         payload: dict[str, Any] = {
             "system_instruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
@@ -234,32 +235,37 @@ class GeminiBrain:
             "tools": [{"function_declarations": TOOL_DECLARATIONS}],
         }
 
-        data = await self._post(payload)
-        model_parts = self._extract_parts(data)
-
-        for _ in range(3):
-            func_calls = [p["functionCall"] for p in model_parts if "functionCall" in p]
-            if not func_calls or tool_handler is None:
-                break
-
-            self.history.append({"role": "model", "parts": model_parts})
-            response_parts: list[dict[str, Any]] = []
-            for call in func_calls:
-                name = call["name"]
-                args = call.get("args") or {}
-                result = await tool_handler(name, args)
-                response_parts.append(
-                    {
-                        "functionResponse": {
-                            "name": name,
-                            "response": result,
-                        }
-                    }
-                )
-            self.history.append({"role": "user", "parts": response_parts})
-            payload["contents"] = list(self.history)
+        try:
             data = await self._post(payload)
             model_parts = self._extract_parts(data)
+
+            for _ in range(3):
+                func_calls = [p["functionCall"] for p in model_parts if "functionCall" in p]
+                if not func_calls or tool_handler is None:
+                    break
+
+                self.history.append({"role": "model", "parts": model_parts})
+                response_parts: list[dict[str, Any]] = []
+                for call in func_calls:
+                    name = call["name"]
+                    args = call.get("args") or {}
+                    result = await tool_handler(name, args)
+                    response_parts.append(
+                        {
+                            "functionResponse": {
+                                "name": name,
+                                "response": result,
+                            }
+                        }
+                    )
+                self.history.append({"role": "user", "parts": response_parts})
+                payload["contents"] = list(self.history)
+                data = await self._post(payload)
+                model_parts = self._extract_parts(data)
+        except Exception:
+            while len(self.history) > history_len_before:
+                self.history.pop()
+            raise
 
         reply = "\n".join(p["text"] for p in model_parts if "text" in p).strip()
         if not reply:
