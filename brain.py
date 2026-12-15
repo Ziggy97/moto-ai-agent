@@ -160,6 +160,14 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "enter_rest_mode",
+        "description": (
+            "Pone el Moto G9 Play en modo descanso: desactiva fotos horarias, centinela, detector de voces, "
+            "alarma disuasiva, presencia, linterna y cámara en vivo, quedando en espera silenciosa."
+        ),
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
         "name": "schedule_reminder",
         "description": "Programa un recordatorio que avisará por Telegram y por voz en el parlante.",
         "parameters": {

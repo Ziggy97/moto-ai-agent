@@ -169,6 +169,14 @@ class TestHardwareAgentAndDashboard(unittest.TestCase):
 
             res_live_off = await agent.handle_tool_call("start_live_camera", {"enabled": False})
             self.assertFalse(res_live_off["live_camera"])
+
+            # 3. Modo descanso (/descansar)
+            res_rest = await agent.handle_tool_call("enter_rest_mode", {})
+            self.assertTrue(res_rest["resting"])
+            self.assertFalse(agent.away_mode)
+            self.assertFalse(agent.sentinel_enabled)
+            self.assertFalse(agent.acoustic_enabled)
+            self.assertFalse(agent.deterrent_enabled)
             await agent.brain.close()
             await agent.tg.close()
 

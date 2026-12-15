@@ -201,6 +201,7 @@ class MotoSentinelAgent:
         self.last_event: str = "Sin alertas"
         self._last_seismic_alert = 0.0
         self._last_acoustic_alert = 0.0
+        self._megaphone_armed = False
         self._mic_lock = asyncio.Lock()
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self.web = LocalWebDashboard(self, port=self.web_port)
@@ -229,6 +230,24 @@ class MotoSentinelAgent:
     def _record_event(self, text: str) -> None:
         stamp = time.strftime("%H:%M:%S")
         self.last_event = f"[{stamp}] {text[:80]}"
+
+    async def enter_rest_mode(self) -> str:
+        """Desactiva todos los modos activos y deja el Moto G9 Play en reposo silencioso."""
+        self.away_mode = False
+        self.sentinel_enabled = False
+        self.acoustic_enabled = False
+        self.deterrent_enabled = False
+        self.presence_enabled = False
+        self._megaphone_armed = False
+        await asyncio.to_thread(self.hw.set_torch, False)
+        if self.web_running:
+            await self.set_live_camera(False)
+        self._record_event("Modo descanso activado")
+        return (
+            "😴 Modo descanso activado.\n"
+            "Desactivé fotos horarias, centinela, detector de voces, alarma disuasiva, "
+            "cámara en vivo y linterna. Quedo en espera silenciosa hasta que me vuelvas a activar (ej. /salir)."
+        )
 
     async def set_away_mode(self, enabled: bool) -> str:
         """Activa o desactiva el Modo Fuera de Casa completo."""
@@ -370,6 +389,10 @@ class MotoSentinelAgent:
             msg = await self.set_away_mode(enabled)
             return {"ok": True, "away_mode": self.away_mode, "message": msg}
 
+        if name == "enter_rest_mode":
+            msg = await self.enter_rest_mode()
+            return {"ok": True, "resting": True, "message": msg}
+
         if name == "start_live_camera":
             enabled = bool(args.get("enabled", True))
             minutes = float(args.get("minutes", 5.0))
@@ -455,25 +478,25 @@ class MotoSentinelAgent:
         await asyncio.to_thread(self.hw.vibrate, 500)
         await asyncio.to_thread(self.hw.speak, f"Recordatorio: {message}")
 
-    async def _handle_command(self, text: str) -> str | None:
+    async def _handle_command(self, text: str, msg: dict[str, Any] | None = None) -> str | None:
         parts = text.split()
         cmd = parts[0].lower()
 
         if cmd in {"/start", "/help", "/ayuda"}:
             return (
                 "🤖 MotoSentinel 24/7 activo en tu Moto G9 Play.\n\n"
-                "🏠 MODO FUERA DE CASA (lo principal):\n"
-                "• /salir — Activa foto cada hora + detector de VOCES (graba 30s si oye voces)\n"
-                "• /volvi — Desactiva todo al regresar a casa\n"
-                "• /vivo [min|off] — Activa cámara en vivo por unos minutos (ej. /vivo 5)\n\n"
-                "🛠️ Otros comandos rápidos (o pídelo hablando/escribiendo):\n"
-                "• /foto — Toma una foto ahora y la analiza\n"
+                "🏠 MODO FUERA DE CASA:\n"
+                "• /salir — Foto cada hora + filtro de VOCES (graba 30s) + respaldo en Drive\n"
+                "• /volvi — Desactiva modo fuera de casa al regresar\n"
+                "• /descansar — Apaga TODO (centinela, voces, cámara en vivo y linterna)\n"
+                "• /vivo [min|off] — Cámara en vivo por datos móviles (ej. /vivo 5)\n"
+                "• /megafono — Manda tu siguiente nota de voz directo al parlante del Moto (volumen máx.)\n\n"
+                "🛠️ Otros comandos:\n"
+                "• /foto — Toma una foto con mejora nocturna y la analiza\n"
+                "• /hablar <texto> — Dice un texto en voz alta por el parlante\n"
                 "• /centinela on|off — Detección de movimiento por cámara\n"
                 "• /alarma on|off|probar — Sirena hablada + flash LED\n"
                 "• /oido on|off — Solo detector de voces humanas\n"
-                "• /presencia <IP>|on|off — Auto-armado Wi-Fi\n"
-                "• /escuchar [seg] — Escucha por el micrófono y responde por parlante\n"
-                "• /hablar <texto> — Habla por el parlante\n"
                 "• /linterna on|off — Flash LED\n"
                 "• /estado — Batería, temperatura y sensores"
             )
@@ -483,6 +506,28 @@ class MotoSentinelAgent:
 
         if cmd in {"/volvi", "/regrese", "/desarmar"}:
             return await self.set_away_mode(False)
+
+        if cmd in {"/descansar", "/dormir", "/pausa", "/apagar"}:
+            return await self.enter_rest_mode()
+
+        if cmd in {"/megafono", "/voz", "/intercom", "/altavoz"}:
+            replied_voice = ((msg or {}).get("reply_to_message") or {}).get("voice")
+            if replied_voice:
+                dest = self.hw.tmp_dir / f"megaphone_in_{int(time.time())}.ogg"
+                downloaded = await self.tg.download_file(replied_voice["file_id"], dest)
+                if downloaded:
+                    ok = await asyncio.to_thread(self.hw.play_audio_file, downloaded)
+                    self._record_event("Megáfono reproducido")
+                    return (
+                        "📢🔊 Reproduciendo tu mensaje de voz al máximo por el parlante del Moto G9 Play."
+                        if ok
+                        else "⚠️ No pude reproducir el audio por el parlante."
+                    )
+            self._megaphone_armed = True
+            return (
+                "📢 Megáfono listo: envía ahora tu **nota de voz** y se reproducirá "
+                "al volumen máximo por el parlante del Moto G9 Play."
+            )
 
         if cmd in {"/vivo", "/panel"}:
             if len(parts) >= 2 and parts[1].lower() in {"off", "0", "no", "apagar"}:
@@ -551,11 +596,11 @@ class MotoSentinelAgent:
             return f"🔦 Linterna {'encendida' if on else 'apagada'}."
 
         if cmd == "/hablar":
-            msg = text[len("/hablar") :].strip()
-            if not msg:
+            msg_text = text[len("/hablar") :].strip()
+            if not msg_text:
                 return "Uso: /hablar Hola desde el Moto G9 Play"
-            await asyncio.to_thread(self.hw.speak, msg)
-            return f"🔊 Dije en voz alta: {msg}"
+            await asyncio.to_thread(self.hw.speak, msg_text)
+            return f"🔊 Dije en voz alta: {msg_text}"
 
         if cmd == "/escuchar":
             secs = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 6
@@ -600,20 +645,31 @@ class MotoSentinelAgent:
                         dest = self.hw.tmp_dir / f"tg_voice_{int(time.time())}.ogg"
                         downloaded = await self.tg.download_file(voice["file_id"], dest)
                         if downloaded:
-                            reply = await self.brain.chat(
-                                "El usuario envió esta nota de voz por Telegram. Responde o ejecuta lo que pide.",
-                                tool_handler=self.handle_tool_call,
-                                audio_path=downloaded,
-                                audio_mime="audio/ogg",
-                            )
-                            await self.tg.send_message(chat_id, reply)
+                            if self._megaphone_armed:
+                                self._megaphone_armed = False
+                                ok = await asyncio.to_thread(self.hw.play_audio_file, downloaded)
+                                self._record_event("Megáfono reproducido")
+                                await self.tg.send_message(
+                                    chat_id,
+                                    "📢🔊 Tu mensaje de voz sonó al máximo por el parlante del Moto G9 Play."
+                                    if ok
+                                    else "⚠️ No pude reproducir tu nota de voz.",
+                                )
+                            else:
+                                reply = await self.brain.chat(
+                                    "El usuario envió esta nota de voz por Telegram. Responde o ejecuta lo que pide.",
+                                    tool_handler=self.handle_tool_call,
+                                    audio_path=downloaded,
+                                    audio_mime="audio/ogg",
+                                )
+                                await self.tg.send_message(chat_id, reply)
                         continue
 
                     if not text:
                         continue
 
                     if text.startswith("/"):
-                        cmd_reply = await self._handle_command(text)
+                        cmd_reply = await self._handle_command(text, msg=msg)
                         if cmd_reply:
                             await self.tg.send_message(chat_id, cmd_reply)
                     else:

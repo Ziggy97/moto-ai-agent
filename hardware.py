@@ -15,6 +15,13 @@ import time
 from pathlib import Path
 from typing import Any
 
+try:
+    from PIL import Image, ImageEnhance, ImageOps, ImageStat
+
+    HAS_PIL = True
+except ImportError:
+    HAS_PIL = False
+
 
 def is_termux_available() -> bool:
     """Devuelve True si los binarios de Termux:API están disponibles."""
@@ -124,13 +131,36 @@ class MotoHardware:
         hour = hour_override if hour_override is not None else time.localtime().tm_hour
         return hour >= 19 or hour < 6
 
+    @staticmethod
+    def enhance_photo(image_path: Path) -> None:
+        """
+        Corrige fotos oscuras o subexpuestas de termux-camera-photo:
+        aplica auto-contraste, realce de brillo adaptativo y nitidez en calidad 92.
+        """
+        if not HAS_PIL or not image_path.exists():
+            return
+        try:
+            with Image.open(image_path) as raw:
+                img = ImageOps.exif_transpose(raw).convert("RGB")
+                mean_luma = float(ImageStat.Stat(img.convert("L")).mean[0])
+                if mean_luma < 90.0:
+                    img = ImageOps.autocontrast(img, cutoff=1)
+                    boost = 2.1 if mean_luma < 35.0 else (1.65 if mean_luma < 60.0 else 1.3)
+                    img = ImageEnhance.Brightness(img).enhance(boost)
+                    img = ImageEnhance.Contrast(img).enhance(1.15)
+                img = ImageEnhance.Sharpness(img).enhance(1.25)
+                img.save(image_path, format="JPEG", quality=92, optimize=True)
+        except Exception:  # noqa: BLE001
+            pass
+
     def take_photo(
         self,
         filename: str | None = None,
         camera_id: str | None = None,
         auto_flash: bool | None = None,
+        enhance: bool = True,
     ) -> Path | None:
-        """Toma una foto con la cámara trasera (0) o frontal (1), con flash automático si está oscuro."""
+        """Toma una foto con la cámara trasera (0) o frontal (1), con mejora nocturna automática."""
         cam = str(camera_id if camera_id is not None else self.camera_id)
         target = self.tmp_dir / (filename or f"photo_{int(time.time())}.jpg")
         if target.exists():
@@ -153,6 +183,8 @@ class MotoHardware:
 
             ok, _ = self._run(["termux-camera-photo", "-c", cam, str(target)], timeout=25)
             if ok and target.exists() and target.stat().st_size > 0:
+                if enhance:
+                    self.enhance_photo(target)
                 return target
             return None
         finally:
@@ -164,6 +196,38 @@ class MotoHardware:
         if self.simulated:
             return True
         ok, _ = self._run(["termux-torch", "on" if on else "off"], timeout=5)
+        return ok
+
+    def set_max_volume(self) -> bool:
+        """Sube el volumen multimedia al máximo para alertas y megáfono."""
+        if self.simulated:
+            return True
+        ok, _ = self._run(["termux-volume", "music", "15"], timeout=5)
+        return ok
+
+    def play_audio_file(self, audio_path: Path) -> bool:
+        """
+        Reproduce una nota de voz de Telegram (OGG/M4A/MP3) por el parlante del Moto G9 Play
+        a volumen máximo usando ffmpeg -> MP3 + termux-media-player.
+        """
+        if not audio_path.exists():
+            return False
+        if self.simulated:
+            return True
+
+        self.set_max_volume()
+        play_target = audio_path
+        if audio_path.suffix.lower() != ".mp3" and shutil.which("ffmpeg"):
+            mp3_path = self.tmp_dir / f"megaphone_{int(time.time())}.mp3"
+            ok_conv, _ = self._run(
+                ["ffmpeg", "-y", "-v", "error", "-i", str(audio_path), "-b:a", "128k", str(mp3_path)],
+                timeout=20,
+            )
+            if ok_conv and mp3_path.exists() and mp3_path.stat().st_size > 0:
+                play_target = mp3_path
+
+        self._run(["termux-media-player", "stop"], timeout=5)
+        ok, _ = self._run(["termux-media-player", "play", str(play_target)], timeout=10)
         return ok
 
     def vibrate(self, duration_ms: int = 300) -> bool:
@@ -179,6 +243,7 @@ class MotoHardware:
             return False
         if self.simulated:
             return True
+        self.set_max_volume()
         ok, _ = self._run(
             ["termux-tts-speak", "-l", self.tts_language, clean_text],
             timeout=30,
